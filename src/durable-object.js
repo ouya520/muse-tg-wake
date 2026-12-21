@@ -82,6 +82,25 @@ function toQueueItem(batch) {
  * 计算下一次需要唤醒 alarm 的时间戳；null 表示当前无待处理工作。
  * 优先级：outbox（正在发/待重试） > /wake 或 /stop 强制冲刷 > 冷却结束 > 去抖截止。
  */
+/**
+ * v3.8.1: trim acked batches first; unacked batches are never evicted,
+ * even when they alone exceed 200 (the 90s fallback mail depends on them).
+ * Excess unacked batches are retained and warned about, never silently dropped.
+ */
+export function trimRecentBatches(state, warn = console.warn) {
+  if (!Array.isArray(state.recent_batches)) state.recent_batches = [];
+  while (state.recent_batches.length > RECENT_BATCH_MAX) {
+    const idx = state.recent_batches.findIndex((b) => b.acked);
+    if (idx === -1) break;
+    state.recent_batches.splice(idx, 1);
+  }
+  const unacked = state.recent_batches.filter((b) => !b.acked).length;
+  if (unacked > 200) {
+    warn(`muse-tg-wake: retaining ${unacked} unacked recent_batches (>200); acked batches trimmed first, unacked never evicted`);
+  }
+  return unacked;
+}
+
 export function computeNextAlarm(state, now, fallbackMailMs = 90000) {
   const candidates = [];
   if (state.outbox.length > 0) {
@@ -264,15 +283,8 @@ export class WakeCoordinator {
         acked_at: null,
       });
     }
-    // v3.8: never evict unacked batches (fallback depends on them); trim acked first.
-    while (state.recent_batches.length > RECENT_BATCH_MAX) {
-      const idx = state.recent_batches.findIndex((b) => b.acked);
-      if (idx === -1) break;
-      state.recent_batches.splice(idx, 1);
-    }
-    if (state.recent_batches.length > 200) {
-      state.recent_batches = state.recent_batches.slice(-200);
-    }
+    // v3.8.1: acked-first trim only; no hard slice that could drop unacked.
+    trimRecentBatches(state);
     state.pending = [];
     state.window_started_at = null;
     state.debounce_deadline = null;

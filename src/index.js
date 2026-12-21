@@ -293,6 +293,44 @@ async function handlePresence(request, env, accountId) {
  * 使其他 Muse 能看见并接着聊。只转发给 allowed_chat_ids 含该 chat_id 的账号；
  * hops>=3 丢弃防循环。合成 update 以目标账号白名单用户身份入队，正文带来源标记。
  */
+export const RELAY_BODY_LIMIT_BYTES = 16384;
+
+/**
+ * v3.8.1: read a JSON body with a hard byte limit on actual bytes read,
+ * so chunked / missing Content-Length cannot bypass the 16KB cap.
+ * Returns { ok:true, body } | { ok:false, status:400|413 }.
+ */
+export async function readJsonLimited(request, limit = RELAY_BODY_LIMIT_BYTES) {
+  const declared = Number(request.headers.get("content-length") || 0);
+  if (declared > limit) return { ok: false, status: 413 };
+  if (!request.body) return { ok: false, status: 400 };
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        try { await reader.cancel(); } catch {}
+        return { ok: false, status: 413 };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, status: 400 };
+  }
+  const buf = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { buf.set(chunk, offset); offset += chunk.byteLength; }
+  try {
+    return { ok: true, body: JSON.parse(new TextDecoder().decode(buf)) };
+  } catch {
+    return { ok: false, status: 400 };
+  }
+}
+
 function clampHops(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return 0;
@@ -315,11 +353,12 @@ async function broadcastReply(env, accountId, chatId, text, hops) {
 }
 
 async function handleRelay(request, env, accountId) {
-  if (Number(request.headers.get("content-length") || 0) > 16384) return json({ ok: false, error: "payload_too_large" }, 413);
+  if (Number(request.headers.get("content-length") || 0) > RELAY_BODY_LIMIT_BYTES) return json({ ok: false, error: "payload_too_large" }, 413);
   const auth = await authorizeQueue(request, env, accountId);
   if (auth.error) return auth.error;
-  let body;
-  try { body = await request.json(); } catch { return json({ ok: false, error: "bad_request" }, 400); }
+  const parsed = await readJsonLimited(request);
+  if (!parsed.ok) return json({ ok: false, error: parsed.status === 413 ? "payload_too_large" : "bad_request" }, parsed.status);
+  const body = parsed.body;
   const chatId = Number(body?.chat_id);
   const text = typeof body?.text === "string" ? body.text.trim() : "";
   const hops = clampHops(body?.hops);
@@ -336,11 +375,12 @@ async function handleRelay(request, env, accountId) {
 /** v3.6 一键回复广播：POST /reply/:account_id（Bearer 队列密钥）body {chat_id,text,hops?}。
  * 用本账号 Bot 发到群里，并同时广播给其他账号队列；只调一次不会忘。 */
 async function handleReply(request, env, accountId) {
-  if (Number(request.headers.get("content-length") || 0) > 16384) return json({ ok: false, error: "payload_too_large" }, 413);
+  if (Number(request.headers.get("content-length") || 0) > RELAY_BODY_LIMIT_BYTES) return json({ ok: false, error: "payload_too_large" }, 413);
   const auth = await authorizeQueue(request, env, accountId);
   if (auth.error) return auth.error;
-  let body;
-  try { body = await request.json(); } catch { return json({ ok: false, error: "bad_request" }, 400); }
+  const parsed = await readJsonLimited(request);
+  if (!parsed.ok) return json({ ok: false, error: parsed.status === 413 ? "payload_too_large" : "bad_request" }, parsed.status);
+  const body = parsed.body;
   const chatId = Number(body?.chat_id);
   const text = typeof body?.text === "string" ? body.text.trim() : "";
   const hops = clampHops(body?.hops);
@@ -350,6 +390,48 @@ async function handleReply(request, env, accountId) {
   if (!sent.ok) return json({ ok: false, error: sent.error }, 502);
   const relayed = hops >= 3 ? [] : await broadcastReply(env, accountId, chatId, text, hops);
   return json({ ok: true, message_id: sent.message_id, relayed }, 200);
+}
+
+/**
+ * v3.8.1 lightweight per-isolate rate limiting for abuse-prone routes
+ * (no WAF rate-limiting ruleset is configured on the zone; this complements,
+ * never replaces, Access/Admin-Secret/Bearer auth). Fixed 60s window per
+ * route group + client IP. Thresholds are generous for legitimate use
+ * (admin UI, one-click reply/relay) while blunting credential guessing.
+ */
+export const RATE_LIMITS = {
+  admin: 300,
+  identify: 30,
+  relay: 300,
+  reply: 300,
+};
+const rateBuckets = new Map();
+
+export function checkRateLimit(request, group, now = Date.now()) {
+  const limit = RATE_LIMITS[group];
+  if (!limit) return true;
+  const ip =
+    request.headers.get("cf-connecting-ip") ||
+    (request.headers.get("x-forwarded-for") || "").split(",")[0].trim() ||
+    "unknown";
+  const key = `${group}:${ip}`;
+  const windowStart = Math.floor(now / 60000) * 60000;
+  let bucket = rateBuckets.get(key);
+  if (!bucket || bucket.windowStart !== windowStart) {
+    bucket = { windowStart, count: 0 };
+    rateBuckets.set(key, bucket);
+    if (rateBuckets.size > 10000) {
+      for (const [k, v] of rateBuckets) {
+        if (v.windowStart !== windowStart) rateBuckets.delete(k);
+      }
+    }
+  }
+  bucket.count += 1;
+  return bucket.count <= limit;
+}
+
+function rateLimited() {
+  return json({ ok: false, error: "rate_limited" }, 429, { "retry-after": "60" });
 }
 
 function handleHealth(env) {
@@ -378,6 +460,7 @@ export default {
       url.pathname,
     );
     if (identifyWebhookMatch) {
+      if (!checkRateLimit(request, "identify")) return rateLimited();
       if (request.method !== "POST") {
         return json({ ok: false, error: "method_not_allowed" }, 405, {
           allow: "POST",
@@ -402,6 +485,10 @@ export default {
         });
       }
       return handleSetupPage(request, env);
+    }
+
+    if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
+      if (!checkRateLimit(request, "admin")) return rateLimited();
     }
 
     if (url.pathname === "/admin") {
@@ -510,12 +597,14 @@ export default {
 
     const replyMatch = /^\/reply\/([^/]+)$/.exec(url.pathname);
     if (replyMatch) {
+      if (!checkRateLimit(request, "reply")) return rateLimited();
       if (request.method !== "POST") return json({ ok: false, error: "method_not_allowed" }, 405, { allow: "POST" });
       return handleReply(request, env, decodeAccountId(replyMatch[1]));
     }
 
     const relayMatch = /^\/relay\/([^/]+)$/.exec(url.pathname);
     if (relayMatch) {
+      if (!checkRateLimit(request, "relay")) return rateLimited();
       if (request.method !== "POST") return json({ ok: false, error: "method_not_allowed" }, 405, { allow: "POST" });
       return handleRelay(request, env, decodeAccountId(relayMatch[1]));
     }

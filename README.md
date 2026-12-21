@@ -1,10 +1,12 @@
-# muse-tg-wake（多账号版 v3.8）
+# muse-tg-wake（多账号版 v3.8.1）
 
-v3.8 安全/可靠性修复：服务端禁止私聊广播（/reply 私聊只发不广播、/relay 私聊不转发且校验源白名单）、hops 钳制 0–3 防负数绕循环、install.sh 处理成功才 seen/ack 且队列干净才报 presence、未 ack 批次不被 20 批上限淘汰、兜底邮件死信 10 分钟后重试、presence 10 秒节流、管理页 Access iss 必填且强制 https、relay/reply 请求体上限。v3.7：在线跳过邮件的批次 90 秒未 ack 补发唤醒邮件。v3.6：一键回复广播 /reply。v3.5：群广播中继 /relay。v3.4：轮换队列密钥。
+v3.8.1 加固：未 ack 批次绝不被 200 条硬截断淘汰（优先清理已 ack、超限保留并告警，90 秒兜底邮件不丢）；install.sh 的 ack 仅在 HTTP 200 时推进游标、非 200 保留游标重试，queue-secret 支持 stdin/环境变量/文件读取（参数方式兼容但会提醒暴露风险），hook 占位符改字面量替换（路径含 `|`、`&`、`\` 不损坏脚本）；`/relay` 与 `/reply` 按实际读取字节硬限 16KB，chunked/无 Content-Length 也拦。v3.8 安全/可靠性修复：服务端禁止私聊广播（/reply 私聊只发不广播、/relay 私聊不转发且校验源白名单）、hops 钳制 0–3 防负数绕循环、install.sh 处理成功才 seen/ack 且队列干净才报 presence、未 ack 批次不被 20 批上限淘汰、兜底邮件死信 10 分钟后重试、presence 10 秒节流、管理页 Access iss 必填且强制 https、relay/reply 请求体上限。v3.7：在线跳过邮件的批次 90 秒未 ack 补发唤醒邮件。v3.6：一键回复广播 /reply。v3.5：群广播中继 /relay。v3.4：轮换队列密钥。
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ouya520/muse-tg-wake)
 
 > 按钮已指向公开仓库 `ouya520/muse-tg-wake`；若要部署自己的副本，请先 fork 并把链接**替换**为你自己的**仓库**地址再点击。
+
+> **⚠️ 已有生产 Worker 升级：禁止 `npm run deploy` / 直接 `wrangler deploy`。** `package.json` 的 `npm run deploy` 已故意禁用（运行即报错退出），因为仓库 `wrangler.toml` 是新部署模板（`ACCOUNTS_JSON=[]` 等占位 vars），直接部署会覆盖线上 `ACCOUNTS_JSON`、抹掉已配置账号。正确的安全升级方式：先跑通全部测试（`npm test`），再用保留 bindings 的部署脚本上传新代码——脚本先读取线上 Worker settings 的全部 plain_text vars（含 `ACCOUNTS_JSON`，读不到即中止），以 `keep_bindings: ["secret_text","secret_key"]` 保留全部 Secrets，只替换代码模块；部署后核对 `GET /health` 版本与账号启用数不变。`wrangler deploy` 只适用于全新部署（尚无账号配置时）。限流：v3.8.1 起 Worker 内置轻量限流（每 IP 每分钟：`/admin*` 300、`/identify-webhook/*` 30、`/relay/*` 300、`/reply/*` 300，超限返回 429）；仍建议在 Cloudflare WAF 再配 Rate Limiting 规则做边缘层防护。`/admin` 本身仍须 Access JWT（配了 `CF_ACCESS_TEAM_DOMAIN`/`CF_ACCESS_AUD` 时）或 Admin Secret 鉴权，限流不能替代鉴权；未配 Access 变量时走 Admin Secret 登录页。
 
 Telegram Webhook → 每账号独立 Durable Object 聚合/去重/冷却/重试 → 域名邮箱唤醒中继，供 Muse 账号被唤醒后通过 Bot API 回复。
 
@@ -237,7 +239,8 @@ muse-tg-wake/
    ```bash
    npx wrangler secret put CF_API_TOKEN
    npx wrangler secret put ADMIN_SECRET
-   npm run deploy
+   # 全新部署尚无账号配置时可用 npx wrangler deploy；已有生产账号时禁止，
+   # 必须走上方「安全升级」保留 bindings 的部署方式（npm run deploy 已禁用）。
    ```
 
    打开 `https://tg-wake.<YOUR_DOMAIN>/setup` 先做自检（红绿灯确认各账号配置状态），再打开 `/admin`，通过 Access 或 `X-Admin-Secret` 进入；此时账号列表为空，可开始加账号。推荐按下方“Cloudflare Access 应用创建”配置免密登录。详见“管理页首次配置（v2.2）”。
@@ -251,15 +254,15 @@ muse-tg-wake/
 3. **跑 Muse 侧安装脚本**（需 `jq` 与 `curl`）：
 
    ```bash
-   bash muse-side/install.sh \
+   printf '%s' '<刚保存的 QUEUE_FETCH_SECRET>' | bash muse-side/install.sh \
      --account <account_id> \
-     --queue-secret <刚保存的 QUEUE_FETCH_SECRET> \
+     --queue-secret-stdin \
      --worker-url https://tg-wake.<YOUR_DOMAIN> \
      [--chat-dir <Muse 本地会话目录>] \
      [--voice-reply | --no-voice-reply]
    ```
 
-   `--voice-reply` 为默认：生成的 `WAKE-HANDLING.md` 会要求回复先发文字，再用 `tts` 合成中文语音转 ogg opus 放入 bridge `runtime/outbox`，由 helper `send_voice` 发语音条；长回复只语音读摘要；合成失败只发文字、不阻塞。若要关闭语音回复，传 `--no-voice-reply`。
+   queue-secret 也可经 `--queue-secret-file <path>` 或环境变量 `MUSE_TG_WAKE_QUEUE_SECRET` 传入；旧 `--queue-secret <value>` 参数兼容保留，但会出现在 `ps` 与 shell 历史中，脚本会打印弃用提醒。`--voice-reply` 为默认：生成的 `WAKE-HANDLING.md` 会要求回复先发文字，再用 `tts` 合成中文语音转 ogg opus 放入 bridge `runtime/outbox`，由 helper `send_voice` 发语音条；长回复只语音读摘要；合成失败只发文字、不阻塞。若要关闭语音回复，传 `--no-voice-reply`。
 
    脚本幂等，生成 `muse-tg-wake-hook.sh`（每 5 秒上报 presence 并拉队列）、`wake-seen.json`（不存在才建）、`wake-state.json`（同批 120 秒只唤醒一次）、`queue-secret.txt`（权限 600）、`WAKE-HANDLING.md` 与 `wake-handler.sh` 桩。启动：
 
@@ -305,11 +308,7 @@ muse-tg-wake/
 
    配置 Access 后，浏览器访问 `/admin` 与 `/setup` 会先经 Access 登录，Worker 再校验 `Cf-Access-Jwt-Assertion`；`/admin` 不再显示 Admin Secret 输入框。如果暂不接 Access，可只保留 `ADMIN_SECRET`，在页面底部输入该密钥后提交（页面不会保存或回显密钥）。
 
-5. 重新部署使变量生效：
-
-   ```bash
-   npm run deploy
-   ```
+5. 重新部署使变量生效：已有生产账号时走上方「安全升级」保留 bindings 的部署方式，**不要** `npm run deploy`（已禁用）或直接 `wrangler deploy`（会覆盖 `ACCOUNTS_JSON`）。
 
 6. 访问 `https://<WORKER_HOST>/admin`：未带凭证时会先看到 HTML 登录页，输入 `ADMIN_SECRET` 后即可看到现有账号列表与新增表单；页面与响应不会显示任何 Secret 值。
 
@@ -355,11 +354,7 @@ muse-tg-wake/
    npx wrangler secret put RESEND_API_KEY__ACCT_B        # mail_channel=resend 时必填
    ```
 
-3. 重新部署使 `ACCOUNTS_JSON` 生效：
-
-   ```bash
-   npm run deploy
-   ```
+3. 重新部署使 `ACCOUNTS_JSON` 生效：已有生产账号时走上方「安全升级」保留 bindings 的部署方式（先读线上 vars 再上传，`keep_bindings` 保留 Secrets），**不要** `npm run deploy`（已禁用）或直接 `wrangler deploy`（模板里的占位 `ACCOUNTS_JSON` 会覆盖线上账号）。
 
 4. 用 `acct-b` 自己的 Bot Token 调用 `setWebhook`，`url` 填 `https://<WORKER_HOST>/webhook/acct-b`，`secret_token` 填 `TG_WEBHOOK_SECRET__ACCT_B` 的值，`allowed_updates` 仍为 `["message","callback_query"]`。
 

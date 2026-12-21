@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# muse-tg-wake v3.8 Muse 侧一键安装脚本。
-# 全仓库仅含占位符；真实 Secret 只通过参数传入并写入权限 600 的本地文件。
+# muse-tg-wake v3.8.1 Muse 侧一键安装脚本。
+# 全仓库仅含占位符；真实 Secret 优先经 stdin/环境变量/文件传入（避免出现在 ps 与 shell 历史），
+# 写入权限 600 的本地文件。--queue-secret 参数仅为兼容保留，会打印弃用提醒。
 set -euo pipefail
 umask 077
 
 ACCOUNT=""
 QUEUE_SECRET=""
+QUEUE_SECRET_FILE=""
+QUEUE_SECRET_STDIN=0
+QUEUE_SECRET_FROM_ARG=0
 WORKER_URL=""
 CHAT_DIR=""
 # v2.5：语音回复默认开启；--no-voice-reply 关闭。
@@ -14,11 +18,17 @@ VOICE_REPLY=1
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  install.sh --account <id> --queue-secret <value> --worker-url <https://...> [--chat-dir <path>] [--voice-reply | --no-voice-reply]
+  install.sh --account <id> --queue-secret-stdin --worker-url <https://...> [--chat-dir <path>] [--voice-reply | --no-voice-reply]
+  printf '%s' "$SECRET" | install.sh --account <id> --queue-secret-stdin --worker-url <https://...>
+  MUSE_TG_WAKE_QUEUE_SECRET=... install.sh --account <id> --worker-url <https://...>
+  install.sh --account <id> --queue-secret-file <path> --worker-url <https://...>
 
 Required:
   --account       账号 ID，例如 acct-a
-  --queue-secret  该账号的 QUEUE_FETCH_SECRET__SUFFIX（本地保存，勿提交）
+  queue-secret    该账号的 QUEUE_FETCH_SECRET__SUFFIX，三选一（本地保存，勿提交）：
+                  --queue-secret-stdin（从 stdin 读，推荐）/ --queue-secret-file <path> /
+                  环境变量 MUSE_TG_WAKE_QUEUE_SECRET；--queue-secret <value> 兼容保留但不推荐
+                  （会出现在 ps 与 shell 历史中）
   --worker-url    Worker 公网地址，例如 https://tg-wake.example.com
 Optional:
   --chat-dir      安装目录，默认当前目录
@@ -35,7 +45,12 @@ while [ "$#" -gt 0 ]; do
       ACCOUNT="$2"; shift 2 ;;
     --queue-secret)
       [ "$#" -ge 2 ] || usage
-      QUEUE_SECRET="$2"; shift 2 ;;
+      QUEUE_SECRET="$2"; QUEUE_SECRET_FROM_ARG=1; shift 2 ;;
+    --queue-secret-file)
+      [ "$#" -ge 2 ] || usage
+      QUEUE_SECRET_FILE="$2"; shift 2 ;;
+    --queue-secret-stdin)
+      QUEUE_SECRET_STDIN=1; shift ;;
     --worker-url)
       [ "$#" -ge 2 ] || usage
       WORKER_URL="$2"; shift 2 ;;
@@ -55,7 +70,19 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$ACCOUNT" ] || { printf 'missing --account\n' >&2; usage; }
-[ -n "$QUEUE_SECRET" ] || { printf 'missing --queue-secret\n' >&2; usage; }
+# v3.8.1: queue-secret 来源优先级 参数(兼容) > 文件 > stdin > 环境变量。
+if [ "$QUEUE_SECRET_FROM_ARG" -eq 1 ]; then
+  printf 'warning: --queue-secret exposes the secret in ps and shell history; prefer --queue-secret-stdin, --queue-secret-file or MUSE_TG_WAKE_QUEUE_SECRET\n' >&2
+elif [ -n "$QUEUE_SECRET_FILE" ]; then
+  [ -f "$QUEUE_SECRET_FILE" ] || { printf 'queue-secret file not found: %s\n' "$QUEUE_SECRET_FILE" >&2; exit 2; }
+  QUEUE_SECRET="$(tr -d '\r\n' < "$QUEUE_SECRET_FILE")"
+elif [ "$QUEUE_SECRET_STDIN" -eq 1 ]; then
+  IFS= read -r QUEUE_SECRET || true
+  QUEUE_SECRET="$(printf '%s' "$QUEUE_SECRET" | tr -d '\r\n')"
+elif [ -n "${MUSE_TG_WAKE_QUEUE_SECRET:-}" ]; then
+  QUEUE_SECRET="$MUSE_TG_WAKE_QUEUE_SECRET"
+fi
+[ -n "$QUEUE_SECRET" ] || { printf 'missing --queue-secret (use --queue-secret-stdin, --queue-secret-file or MUSE_TG_WAKE_QUEUE_SECRET)\n' >&2; usage; }
 [ -n "$WORKER_URL" ] || { printf 'missing --worker-url\n' >&2; usage; }
 
 printf '%s' "$ACCOUNT" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,23}$' || {
@@ -219,11 +246,17 @@ fetch_queue() {
 
 ack_batch() {
   local id="$1"
-  local payload
+  local payload code
   payload="$(jq -nc --arg id "$id" '{batch_id: $id}')"
-  curl -sS -o /dev/null -X POST "$WORKER_URL/queue/$ACCOUNT/ack" \
-    -H "$(auth_header)" -H 'content-type: application/json' -d "$payload" 2>/dev/null \
-    || log "ack failed batch_id=$id"
+  code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$WORKER_URL/queue/$ACCOUNT/ack" \
+    -H "$(auth_header)" -H 'content-type: application/json' -d "$payload" 2>/dev/null || printf '000')"
+  # v3.8.1: only HTTP 200 advances the cursor; non-200 keeps it for retry.
+  if [ "$code" = "200" ]; then
+    printf '%s' "$id" > "$CURSOR_FILE"
+    return 0
+  fi
+  log "ack failed batch_id=$id status=$code (cursor not advanced, will retry)"
+  return 1
 }
 
 process_item() {
@@ -238,15 +271,20 @@ process_item() {
   fi
   if seen_has "$id"; then
     log "duplicate seen batch_id=$id"
-    ack_batch "$id"
-    return 0
+    if ack_batch "$id"; then
+      return 0
+    fi
+    return 1
   fi
   printf '%s\n' "$item" > "$BATCH_DIR/$id.json"
   if trigger_wake "$id" "$BATCH_DIR/$id.json"; then
     mark_seen "$id"
-    ack_batch "$id"
-    printf '%s' "$id" > "$CURSOR_FILE"
-    log "processed batch_id=$id"
+    if ack_batch "$id"; then
+      log "processed batch_id=$id"
+    else
+      log "processed but ack failed batch_id=$id (cursor kept, will retry ack)"
+      return 1
+    fi
   else
     log "not processed yet batch_id=$id (will retry / fallback mail)"
     return 1
@@ -271,11 +309,17 @@ main() {
 
 main "$@"
 HOOK_EOF
-  sed -i \
-    -e "s|__ACCOUNT__|$ACCOUNT|g" \
-    -e "s|__WORKER_URL__|$WORKER_URL|g" \
-    -e "s|__BASE_DIR__|$BASE_DIR|g" \
-    "$HOOK"
+  # v3.8.1: literal placeholder replacement (paths may contain |, & or \).
+  command -v python3 >/dev/null 2>&1 || { printf 'python3 is required for safe hook generation\n' >&2; exit 2; }
+  HOOK_PATH="$HOOK" ACCOUNT_VALUE="$ACCOUNT" WORKER_URL_VALUE="$WORKER_URL" BASE_DIR_VALUE="$BASE_DIR" python3 - <<'PYEOF'
+import os, pathlib
+path = pathlib.Path(os.environ["HOOK_PATH"])
+text = path.read_text()
+text = text.replace("__ACCOUNT__", os.environ["ACCOUNT_VALUE"])
+text = text.replace("__WORKER_URL__", os.environ["WORKER_URL_VALUE"])
+text = text.replace("__BASE_DIR__", os.environ["BASE_DIR_VALUE"])
+path.write_text(text)
+PYEOF
   chmod 700 "$HOOK"
   printf 'created %s\n' "$HOOK"
 else

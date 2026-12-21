@@ -1,0 +1,19 @@
+{
+  "name": "muse-tg-wake",
+  "version": "2.5.0",
+  "private": true,
+  "type": "module",
+  "description": "Multi-account Telegram Webhook -> per-account Durable Object aggregation/cooldown/retry/queue API/admin provisioning/presence-aware mail skip/one-click deploy/setup self-check/voice reply -> domain email wake relay for Muse",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

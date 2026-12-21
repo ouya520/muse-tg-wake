@@ -1,0 +1,57 @@
+name = "muse-tg-wake"
+main = "src/index.js"
+compatibility_date = "2025-05-01"
+
+# 不暴露 workers.dev / preview URL，只通过自定义域或已配置的 routes 接 Telegram Webhook。
+workers_dev = false
+preview_urls = false
+
+# 每个 account_id 一个独立 Durable Object 实例（DO id 由 account_id 派生），
+# 队列、去重、去抖、冷却、/stop、重试、batch_id 全部按账号隔离。
+# 严禁用 KV 做读-改-写队列。
+[[durable_objects.bindings]]
+name = "WAKE_DO"
+class_name = "WakeCoordinator"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WakeCoordinator"]
+
+# 非敏感运行参数（不要在此处放任何密钥 / Token / chat_id / 用户 ID）。
+# v2.4 一键部署默认：去抖 3s、封顶 <=10s、冷却 25s、在线窗口 30s。
+# 代码内仍限制去抖 3000-10000ms、封顶 <=30000ms、冷却 10000-90000ms、正文 <=6000 字符。
+[vars]
+DEBOUNCE_MS = "3000"
+MAX_DEBOUNCE_MS = "10000"
+COOLDOWN_MS = "25000"
+MAX_SEND_ATTEMPTS = "5"
+RETRY_BASE_MS = "5000"
+RETRY_MAX_MS = "300000"
+# v2.3 在线判定窗口：now - last_presence_at <= PRESENCE_TTL_MS 视为在线，
+# 此时聚合批次只进队列、跳过唤醒邮件（默认 30000ms，代码内限制 0-3600000ms）。
+PRESENCE_TTL_MS = "30000"
+
+# 管理页（v2.2）使用的非敏感变量（占位符，部署前替换）。
+# CF_API_TOKEN 与 ADMIN_SECRET 是 Secret，不要写在这里，用 `wrangler secret put` 注入。
+CF_ACCOUNT_ID = "00000000000000000000000000000000"
+CF_WORKER_NAME = "muse-tg-wake"
+# 接入 Cloudflare Access 时填写；两者都填写后 /admin 优先校验 Access JWT。
+# 留空时退回 X-Admin-Secret 校验；两者都未配置时 /admin 返回 503。
+CF_ACCESS_TEAM_DOMAIN = ""
+CF_ACCESS_AUD = ""
+# 新增账号时 setWebhook 使用的公网基地址（默认即 https://tg-wake.909885.xyz）。
+PUBLIC_BASE_URL = "https://tg-wake.909885.xyz"
+
+# 多账号非敏感配置（占位符示例，部署前替换为自己的值）。
+# 每个条目只允许：account_id / wake_from / wake_to / mail_channel / enabled。
+# 敏感值不要写在这里，用 `wrangler secret put NAME__SUFFIX` 注入：
+#   acct-a -> 后缀 ACCT_A：TG_WEBHOOK_SECRET__ACCT_A、ALLOWED_USER_ID__ACCT_A、
+#   ALLOWED_CHAT_IDS__ACCT_A、QUEUE_FETCH_SECRET__ACCT_A（/queue 与 /presence Bearer）、
+#   TG_BOT_TOKEN__ACCT_A（可选，typing/callback 应答）、RESEND_API_KEY__ACCT_A（可选）
+ACCOUNTS_JSON = "[]"
+
+# 可选通道：Cloudflare send_email 绑定（共享绑定，按账号配置决定是否使用）。
+# 使用前需在 Cloudflare 侧完成发信域名接入，并把对应账号的 wake_to 配为已验证目的地址。
+# 若暂不启用该通道（全部账号 mail_channel=resend），部署前可删除本段。
+[[send_email]]
+name = "WAKE_EMAIL"

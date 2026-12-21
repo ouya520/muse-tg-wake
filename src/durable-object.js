@@ -1,5 +1,6 @@
 import {
   DO_STATE_KEY,
+  IDENTIFY_TTL_MS,
   RECENT_BATCH_MAX,
   SEEN_MAX,
   SEEN_TTL_MS,
@@ -35,6 +36,8 @@ export function createInitialState() {
     last_ingest_at: null,
     last_send_at: null,
     last_presence_at: null,
+    // v2.7 识别码临时区：每条 { code, account_id, bot, created_at, expires_at, claimed }。
+    identify_codes: [],
   };
 }
 
@@ -50,6 +53,7 @@ function hydrateState(raw) {
     sent_batches: Array.isArray(raw.sent_batches) ? raw.sent_batches : [],
     dead_letters: Array.isArray(raw.dead_letters) ? raw.dead_letters : [],
     recent_batches: Array.isArray(raw.recent_batches) ? raw.recent_batches : [],
+    identify_codes: Array.isArray(raw.identify_codes) ? raw.identify_codes : [],
   };
 }
 
@@ -66,6 +70,7 @@ function toQueueItem(batch) {
     acked: Boolean(batch.acked),
     acked_at: batch.acked_at ?? null,
     mail_skipped_presence: Boolean(batch.mail_skipped_presence),
+    fallback_email_sent: Boolean(batch.fallback_email_sent),
     part: batch.part ?? 1,
     total: batch.total ?? 1,
     stop: Boolean(batch.stop),
@@ -77,17 +82,31 @@ function toQueueItem(batch) {
  * 计算下一次需要唤醒 alarm 的时间戳；null 表示当前无待处理工作。
  * 优先级：outbox（正在发/待重试） > /wake 或 /stop 强制冲刷 > 冷却结束 > 去抖截止。
  */
-export function computeNextAlarm(state, now) {
+export function computeNextAlarm(state, now, fallbackMailMs = 90000) {
+  const candidates = [];
   if (state.outbox.length > 0) {
     const head = state.outbox[0];
-    return Math.max(head.next_attempt_at ?? now, now);
+    candidates.push(Math.max(head.next_attempt_at ?? now, now));
   }
   if (state.pending.length > 0) {
-    if (state.force_flush) return now;
-    if (state.cooldown_until > now) return state.cooldown_until;
-    return Math.max(state.debounce_deadline ?? now, now);
+    if (state.force_flush) candidates.push(now);
+    else if (state.cooldown_until > now) candidates.push(state.cooldown_until);
+    else candidates.push(Math.max(state.debounce_deadline ?? now, now));
   }
-  return null;
+  // v3.7：在线跳过邮件且未 ack 的批次，到期补发唤醒邮件。
+  for (const batch of state.recent_batches || []) {
+    if (
+      batch.mail_skipped_presence &&
+      !batch.acked &&
+      !batch.email_sent &&
+      !batch.stop &&
+      !batch.fallback_queued_at &&
+      typeof batch.created_ts === "number"
+    ) {
+      candidates.push(Math.max(batch.created_ts + fallbackMailMs, batch.fallback_retry_at || 0, now));
+    }
+  }
+  return candidates.length ? Math.min(...candidates) : null;
 }
 
 /**
@@ -148,7 +167,7 @@ export class WakeCoordinator {
   }
 
   async _schedule(state, now) {
-    const next = computeNextAlarm(state, now);
+    const next = computeNextAlarm(state, now, this.config.fallbackMailMs);
     if (next === null) {
       await this.storage.deleteAlarm();
       return;
@@ -245,8 +264,14 @@ export class WakeCoordinator {
         acked_at: null,
       });
     }
-    if (state.recent_batches.length > RECENT_BATCH_MAX) {
-      state.recent_batches = state.recent_batches.slice(-RECENT_BATCH_MAX);
+    // v3.8: never evict unacked batches (fallback depends on them); trim acked first.
+    while (state.recent_batches.length > RECENT_BATCH_MAX) {
+      const idx = state.recent_batches.findIndex((b) => b.acked);
+      if (idx === -1) break;
+      state.recent_batches.splice(idx, 1);
+    }
+    if (state.recent_batches.length > 200) {
+      state.recent_batches = state.recent_batches.slice(-200);
     }
     state.pending = [];
     state.window_started_at = null;
@@ -368,6 +393,43 @@ export class WakeCoordinator {
         await this._save(state);
       }
 
+      // v3.7：跳过邮件的批次超时未 ack -> 入 outbox 补发（同 batch_id，拉取端去重）。
+      let fallbackQueued = false;
+      for (const batch of state.recent_batches) {
+        if (
+          batch.mail_skipped_presence &&
+          !batch.acked &&
+          !batch.email_sent &&
+          !batch.stop &&
+          !batch.fallback_queued_at &&
+          typeof batch.created_ts === "number" &&
+          now - batch.created_ts >= this.config.fallbackMailMs &&
+          now >= (batch.fallback_retry_at || 0) &&
+          !state.outbox.some((item) => item.batch_id === batch.batch_id)
+        ) {
+          batch.fallback_queued_at = now;
+          fallbackQueued = true;
+          state.outbox.push({
+            batch_id: batch.batch_id,
+            account_id: batch.account_id,
+            subject: batch.subject,
+            text: batch.text,
+            created_at: batch.created_at,
+            created_ts: batch.created_ts,
+            part: batch.part ?? 1,
+            total: batch.total ?? 1,
+            stop: false,
+            stop_seq: 0,
+            message_ids: batch.message_ids ?? [],
+            attempts: 0,
+            next_attempt_at: now,
+            fallback: true,
+          });
+        }
+      }
+
+      if (fallbackQueued) await this._save(state);
+
       if (state.outbox.length > 0) {
         const head = state.outbox[0];
         const due = head.next_attempt_at ?? 0;
@@ -433,6 +495,7 @@ export class WakeCoordinator {
         if (recent) {
           recent.email_sent = true;
           recent.email_sent_at = finishedAt;
+          if (toSend.fallback) recent.fallback_email_sent = true;
         }
 
         if (state.outbox.length === 0) {
@@ -458,6 +521,13 @@ export class WakeCoordinator {
           });
           if (state.dead_letters.length > 20) {
             state.dead_letters = state.dead_letters.slice(-20);
+          }
+          if (head.fallback) {
+            const recent = state.recent_batches.find((b) => b.batch_id === head.batch_id);
+            if (recent && !recent.acked) {
+              recent.fallback_queued_at = null;
+              recent.fallback_retry_at = finishedAt + 10 * 60 * 1000;
+            }
           }
 
           if (state.outbox.length === 0) {
@@ -536,6 +606,7 @@ export class WakeCoordinator {
         target.acked = true;
         target.acked_at = now;
         await this._save(state);
+        await this._schedule(state, now);
       }
       return Response.json(
         {
@@ -559,6 +630,9 @@ export class WakeCoordinator {
     return this._exclusive(async () => {
       const state = await this._load();
       state.account_id = account.account_id;
+      if (typeof state.last_presence_at === "number" && now - state.last_presence_at < 10000) {
+        return Response.json({ ok: true, account_id: account.account_id, last_presence_at: state.last_presence_at, throttled: true }, { status: 200 });
+      }
       state.last_presence_at = now;
       await this._save(state);
       return Response.json(
@@ -608,6 +682,254 @@ export class WakeCoordinator {
     );
   }
 
+  /** v2.7：写入一次性识别码（10 分钟有效）。新账号尚未写入配置时也可创建。 */
+  async _handleIdentifyCreate(request) {
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return Response.json({ ok: false, error: "bad_json" }, { status: 400 });
+    }
+    const code = typeof body?.code === "string" ? body.code.trim() : "";
+    const accountId =
+      typeof body?.account_id === "string" ? body.account_id : this.accountId;
+    if (!/^[A-Za-z0-9_-]{4,128}$/.test(code) || !accountId) {
+      return Response.json({ ok: false, error: "bad_request" }, { status: 400 });
+    }
+    const bot = body.bot && typeof body.bot === "object" ? body.bot : {};
+    // v3.0：临时 Webhook 上下文只在 DO 内部保存，绝不通过公开接口返回。
+    const webhookSecret =
+      typeof body.webhook_secret === "string" && /^[A-Za-z0-9_-]{10,128}$/.test(body.webhook_secret)
+        ? body.webhook_secret
+        : null;
+    const botToken =
+      typeof body.bot_token === "string" && body.bot_token.length <= 1024
+        ? body.bot_token
+        : null;
+    const originalWebhook =
+      body.original_webhook && typeof body.original_webhook === "object"
+        ? {
+            url:
+              typeof body.original_webhook.url === "string"
+                ? body.original_webhook.url
+                : "",
+            allowed_updates: Array.isArray(body.original_webhook.allowed_updates)
+              ? body.original_webhook.allowed_updates
+              : null,
+          }
+        : null;
+    const now = this.deps.now();
+    const expiresAt = now + IDENTIFY_TTL_MS;
+    return this._exclusive(async () => {
+      const state = await this._load();
+      state.identify_codes = (Array.isArray(state.identify_codes)
+        ? state.identify_codes
+        : []
+      ).filter((item) => item && Number(item.expires_at) > now);
+      state.identify_codes.push({
+        code,
+        account_id: accountId,
+        bot: {
+          id: bot.id ?? null,
+          username: typeof bot.username === "string" ? bot.username : "",
+        },
+        created_at: now,
+        expires_at: expiresAt,
+        claimed: null,
+        webhook_secret: webhookSecret,
+        bot_token: botToken,
+        original_webhook: originalWebhook,
+        webhook_set: webhookSecret !== null,
+        restored: false,
+      });
+      if (state.identify_codes.length > 20) {
+        state.identify_codes = state.identify_codes.slice(-20);
+      }
+      await this._save(state);
+      return Response.json({ ok: true, code, expires_at: expiresAt }, { status: 200 });
+    });
+  }
+
+  /** v2.7：带码 /start 到达时，只记录第一个 user_id/chat_id，覆盖写无效。 */
+  async _handleIdentifyClaim(request) {
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return Response.json({ ok: false, error: "bad_json" }, { status: 400 });
+    }
+    const code = typeof body?.code === "string" ? body.code.trim() : "";
+    const userId = typeof body?.user_id === "string" ? body.user_id : "";
+    const chatId = typeof body?.chat_id === "string" ? body.chat_id : "";
+    if (
+      !/^[A-Za-z0-9_-]{4,128}$/.test(code) ||
+      !/^-?\d{1,20}$/.test(userId) ||
+      !/^-?\d{1,20}$/.test(chatId)
+    ) {
+      return Response.json({ ok: false, error: "bad_request" }, { status: 400 });
+    }
+    const now = this.deps.now();
+    return this._exclusive(async () => {
+      const state = await this._load();
+      const list = Array.isArray(state.identify_codes) ? state.identify_codes : [];
+      const target = list.find((item) => item && item.code === code);
+      if (!target) {
+        return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+      }
+      if (Number(target.expires_at) <= now) {
+        // v3.0：保留过期记录，供 Worker 恢复原 Webhook；创建时会自动清理过期项。
+        return Response.json({ ok: false, error: "expired" }, { status: 410 });
+      }
+      if (target.claimed) {
+        // 单次使用：第一个 /start 胜出，后续点击不覆盖。
+        return Response.json(
+          { ok: true, claimed: false, reason: "already_claimed" },
+          { status: 200 },
+        );
+      }
+      target.claimed = { user_id: userId, chat_id: chatId, at: now };
+      await this._save(state);
+      return Response.json({ ok: true, claimed: true }, { status: 200 });
+    });
+  }
+
+  /** v2.7：管理页轮询读取；成功返回一次后即消费该码（不可重复回填）。 */
+  async _handleIdentifyRead(request) {
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return Response.json({ ok: false, error: "bad_json" }, { status: 400 });
+    }
+    const code = typeof body?.code === "string" ? body.code.trim() : "";
+    if (!/^[A-Za-z0-9_-]{4,128}$/.test(code)) {
+      return Response.json({ ok: false, error: "bad_request" }, { status: 400 });
+    }
+    const now = this.deps.now();
+    return this._exclusive(async () => {
+      const state = await this._load();
+      const list = Array.isArray(state.identify_codes) ? state.identify_codes : [];
+      const index = list.findIndex((item) => item && item.code === code);
+      if (index < 0) {
+        return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+      }
+      const target = list[index];
+      if (Number(target.expires_at) <= now) {
+        // v3.0：不立即删除，先让调用方恢复原 Webhook；后续 identify/create 会清理过期项。
+        return Response.json({ ok: false, error: "expired" }, { status: 410 });
+      }
+      if (!target.claimed) {
+        return Response.json({ ok: false, error: "pending" }, { status: 202 });
+      }
+      const result = {
+        ok: true,
+        account_id: target.account_id,
+        bot: {
+          id: target.bot?.id ?? null,
+          username: target.bot?.username ?? "",
+        },
+        user_id: target.claimed.user_id,
+        chat_id: target.claimed.chat_id,
+        claimed_at: target.claimed.at ?? null,
+      };
+      list.splice(index, 1);
+      state.identify_codes = list;
+      await this._save(state);
+      return Response.json(result, { status: 200 });
+    });
+  }
+
+  /** v3.0：供临时 Webhook 回调校验 secret_token 与有效期；仅 Worker 内部调用。 */
+  async _handleIdentifyContext(request) {
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return Response.json({ ok: false, error: "bad_json" }, { status: 400 });
+    }
+    const code = typeof body?.code === "string" ? body.code.trim() : "";
+    if (!/^[A-Za-z0-9_-]{4,128}$/.test(code)) {
+      return Response.json({ ok: false, error: "bad_request" }, { status: 400 });
+    }
+    const target = ((await this._load()).identify_codes || []).find(
+      (item) => item && item.code === code,
+    );
+    if (!target) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+    const now = this.deps.now();
+    return Response.json(
+      {
+        ok: true,
+        account_id: target.account_id,
+        webhook_secret: target.webhook_secret ?? null,
+        expires_at: Number(target.expires_at),
+        expired: Number(target.expires_at) <= now,
+        claimed: Boolean(target.claimed),
+        restored: Boolean(target.restored),
+      },
+      { status: 200 },
+    );
+  }
+
+  /** v3.0：读取恢复原 Webhook 所需上下文；bot_token 只在 Worker 与 DO 之间传递。 */
+  async _handleIdentifyRestoreInfo(request) {
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return Response.json({ ok: false, error: "bad_json" }, { status: 400 });
+    }
+    const code = typeof body?.code === "string" ? body.code.trim() : "";
+    if (!/^[A-Za-z0-9_-]{4,128}$/.test(code)) {
+      return Response.json({ ok: false, error: "bad_request" }, { status: 400 });
+    }
+    return this._exclusive(async () => {
+      const state = await this._load();
+      const target = (Array.isArray(state.identify_codes) ? state.identify_codes : []).find(
+        (item) => item && item.code === code,
+      );
+      if (!target) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+      if (target.restored) {
+        return Response.json({ ok: true, already_restored: true }, { status: 200 });
+      }
+      return Response.json(
+        {
+          ok: true,
+          already_restored: false,
+          bot_token: target.bot_token ?? null,
+          original_webhook: target.original_webhook ?? null,
+          webhook_set: Boolean(target.webhook_set),
+          account_id: target.account_id,
+        },
+        { status: 200 },
+      );
+    });
+  }
+
+  /** v3.0：标记恢复已完成，避免重复调用 Telegram；成功后可从临时区移除。 */
+  async _handleIdentifyRestoreDone(request) {
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return Response.json({ ok: false, error: "bad_json" }, { status: 400 });
+    }
+    const code = typeof body?.code === "string" ? body.code.trim() : "";
+    if (!/^[A-Za-z0-9_-]{4,128}$/.test(code)) {
+      return Response.json({ ok: false, error: "bad_request" }, { status: 400 });
+    }
+    return this._exclusive(async () => {
+      const state = await this._load();
+      const list = Array.isArray(state.identify_codes) ? state.identify_codes : [];
+      const target = list.find((item) => item && item.code === code);
+      if (!target) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+      target.restored = true;
+      // 保留记录：管理页仍需轮询回填，重复回调仍需返回 409/410；
+      // 过期项由下一次 identify/create 统一清理。
+      await this._save(state);
+      return Response.json({ ok: true, code }, { status: 200 });
+    });
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
     const isIngest = request.method === "POST" && url.pathname === "/ingest";
@@ -615,7 +937,31 @@ export class WakeCoordinator {
     const isAck = request.method === "POST" && url.pathname === "/ack";
     const isPresence = request.method === "POST" && url.pathname === "/presence";
     const isStatus = request.method === "GET" && url.pathname === "/status";
-    if (!isIngest && !isQueue && !isAck && !isPresence && !isStatus) {
+    const isIdentifyCreate =
+      request.method === "POST" && url.pathname === "/identify/create";
+    const isIdentifyClaim =
+      request.method === "POST" && url.pathname === "/identify/claim";
+    const isIdentifyRead =
+      request.method === "POST" && url.pathname === "/identify/read";
+    const isIdentifyContext =
+      request.method === "POST" && url.pathname === "/identify/context";
+    const isIdentifyRestoreInfo =
+      request.method === "POST" && url.pathname === "/identify/restore-info";
+    const isIdentifyRestoreDone =
+      request.method === "POST" && url.pathname === "/identify/restore-done";
+    if (
+      !isIngest &&
+      !isQueue &&
+      !isAck &&
+      !isPresence &&
+      !isStatus &&
+      !isIdentifyCreate &&
+      !isIdentifyClaim &&
+      !isIdentifyRead &&
+      !isIdentifyContext &&
+      !isIdentifyRestoreInfo &&
+      !isIdentifyRestoreDone
+    ) {
       return Response.json({ ok: false, error: "not_found" }, { status: 404 });
     }
 
@@ -635,6 +981,12 @@ export class WakeCoordinator {
     if (isAck) return this._handleAck(request);
     if (isPresence) return this._handlePresence();
     if (isStatus) return this._handleStatus();
+    if (isIdentifyCreate) return this._handleIdentifyCreate(request);
+    if (isIdentifyClaim) return this._handleIdentifyClaim(request);
+    if (isIdentifyRead) return this._handleIdentifyRead(request);
+    if (isIdentifyContext) return this._handleIdentifyContext(request);
+    if (isIdentifyRestoreInfo) return this._handleIdentifyRestoreInfo(request);
+    if (isIdentifyRestoreDone) return this._handleIdentifyRestoreDone(request);
 
     let update;
     try {

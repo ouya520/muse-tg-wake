@@ -3,12 +3,26 @@ import {
   VERSION,
   doNameForAccount,
   resolveAccount,
+  loadAccounts,
   summarizeAccounts,
 } from "./config.js";
 import { ACCOUNT_HEADER, WakeCoordinator } from "./durable-object.js";
-import { handleAdminCreateAccount, handleAdminPage } from "./admin.js";
+import {
+  handleAdminAccountDelete,
+  handleAdminAccountPatch,
+  handleAdminAccountTest,
+  handleAdminAccountToggle,
+  handleAdminRotateQueueSecret,
+  handleAdminCreateAccount,
+  handleAdminIdentify,
+  handleAdminIdentifyRead,
+  handleAdminPage,
+  handleAdminSaveDefaults,
+} from "./admin.js";
 import { handleSetupPage } from "./setup.js";
+import { handleIdentifyWebhook } from "./identify-webhook.js";
 import { constantTimeEqual } from "./secure.js";
+import { startIdentityFromUpdate, sendTextMessage } from "./telegram.js";
 
 export { WakeCoordinator, constantTimeEqual };
 
@@ -21,6 +35,22 @@ function json(data, status = 200, extraHeaders = {}) {
       ...extraHeaders,
     },
   });
+}
+
+/** 向指定账号 DO 发一个内部 POST；调用方负责校验 WAKE_DO 存在。 */
+async function postToDo(env, accountId, path, payload) {
+  const namespace = env.WAKE_DO;
+  const stub = namespace.get(namespace.idFromName(doNameForAccount(accountId)));
+  return stub.fetch(
+    new Request(`https://wake-do.internal${path}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        [ACCOUNT_HEADER]: accountId,
+      },
+      body: JSON.stringify(payload),
+    }),
+  );
 }
 
 async function handleWebhook(request, env, accountId) {
@@ -66,6 +96,24 @@ async function handleWebhook(request, env, accountId) {
     typeof namespace.get !== "function"
   ) {
     return json({ ok: false, error: "server_misconfigured" }, 500);
+  }
+
+  // v2.7：带识别码的 /start 在进入白名单门控前记录 user_id/chat_id 到 DO 临时区。
+  // 未带码的消息完全走原路径，陌生人仍会被 DO 白名单丢弃。
+  let parsedUpdate = null;
+  try {
+    parsedUpdate = JSON.parse(body);
+  } catch {
+    parsedUpdate = null;
+  }
+  const identity = startIdentityFromUpdate(parsedUpdate);
+  if (identity) {
+    try {
+      await postToDo(env, accountId, "/identify/claim", identity);
+    } catch {
+      // 识别失败不阻塞 Telegram 重试；统一返回 200，不泄露码是否有效。
+    }
+    return json({ ok: true, identification: "processed" }, 200);
   }
 
   try {
@@ -238,6 +286,72 @@ async function handlePresence(request, env, accountId) {
   }
 }
 
+
+/**
+ * v3.5 群广播中继：POST /relay/:account_id（Bearer 队列密钥）
+ * body {chat_id, text, hops?}。把本账号在群里的回复转发进其他启用账号的队列，
+ * 使其他 Muse 能看见并接着聊。只转发给 allowed_chat_ids 含该 chat_id 的账号；
+ * hops>=3 丢弃防循环。合成 update 以目标账号白名单用户身份入队，正文带来源标记。
+ */
+function clampHops(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.min(3, Math.max(0, Math.floor(n)));
+}
+
+async function broadcastReply(env, accountId, chatId, text, hops) {
+  // v3.8 P0: private chats are never broadcast, regardless of client procedure.
+  if (!(chatId < 0)) return [];
+  const targets = loadAccounts(env).accounts
+    .filter((a) => a.enabled && a.account_id !== accountId)
+    .map((a) => resolveAccount(env, a.account_id))
+    .filter((a) => a && a.allowed_chat_ids && [...a.allowed_chat_ids].map(Number).includes(chatId));
+  const relayed = [];
+  for (const target of targets) {
+    const update = { update_id: -(Math.floor(Math.random() * 2 ** 31) + 1), message: { message_id: 0, date: Math.floor(Date.now() / 1000), chat: { id: chatId, type: chatId < 0 ? "supergroup" : "private" }, from: { id: Number(target.allowed_user_id), is_bot: false, first_name: accountId }, text: `[群广播·${accountId} 的回复·hops=${hops + 1}] ${text.slice(0, 3500)}` } };
+    try { const resp = await postToDo(env, target.account_id, "/ingest", update); if (resp.ok) relayed.push(target.account_id); } catch {}
+  }
+  return relayed;
+}
+
+async function handleRelay(request, env, accountId) {
+  if (Number(request.headers.get("content-length") || 0) > 16384) return json({ ok: false, error: "payload_too_large" }, 413);
+  const auth = await authorizeQueue(request, env, accountId);
+  if (auth.error) return auth.error;
+  let body;
+  try { body = await request.json(); } catch { return json({ ok: false, error: "bad_request" }, 400); }
+  const chatId = Number(body?.chat_id);
+  const text = typeof body?.text === "string" ? body.text.trim() : "";
+  const hops = clampHops(body?.hops);
+  if (!Number.isFinite(chatId) || !text) return json({ ok: false, error: "bad_request" }, 400);
+  if (!(chatId < 0)) return json({ ok: true, relayed: [], reason: "private_not_broadcast" }, 200);
+  if (![...auth.account.allowed_chat_ids].map(Number).includes(chatId)) return json({ ok: false, error: "chat_not_allowed" }, 403);
+  if (hops >= 3) return json({ ok: true, relayed: [], reason: "hop_limit" }, 200);
+  if (!getNamespace(env)) return json({ ok: false, error: "server_misconfigured" }, 500);
+  const relayed = await broadcastReply(env, accountId, chatId, text, hops);
+  return json({ ok: true, relayed }, 200);
+}
+
+
+/** v3.6 一键回复广播：POST /reply/:account_id（Bearer 队列密钥）body {chat_id,text,hops?}。
+ * 用本账号 Bot 发到群里，并同时广播给其他账号队列；只调一次不会忘。 */
+async function handleReply(request, env, accountId) {
+  if (Number(request.headers.get("content-length") || 0) > 16384) return json({ ok: false, error: "payload_too_large" }, 413);
+  const auth = await authorizeQueue(request, env, accountId);
+  if (auth.error) return auth.error;
+  let body;
+  try { body = await request.json(); } catch { return json({ ok: false, error: "bad_request" }, 400); }
+  const chatId = Number(body?.chat_id);
+  const text = typeof body?.text === "string" ? body.text.trim() : "";
+  const hops = clampHops(body?.hops);
+  if (!Number.isFinite(chatId) || !text) return json({ ok: false, error: "bad_request" }, 400);
+  if (![...auth.account.allowed_chat_ids].map(Number).includes(chatId)) return json({ ok: false, error: "chat_not_allowed" }, 403);
+  const sent = await sendTextMessage(auth.account.bot_token, chatId, text.slice(0, 4096));
+  if (!sent.ok) return json({ ok: false, error: sent.error }, 502);
+  const relayed = hops >= 3 ? [] : await broadcastReply(env, accountId, chatId, text, hops);
+  return json({ ok: true, message_id: sent.message_id, relayed }, 200);
+}
+
 function handleHealth(env) {
   // 只返回版本、静态状态与各账号的 account_id/enabled，绝不返回任何配置值。
   const accounts = summarizeAccounts(env);
@@ -259,6 +373,18 @@ function handleHealth(env) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+
+    const identifyWebhookMatch = /^\/identify-webhook\/([^/]+)$/.exec(
+      url.pathname,
+    );
+    if (identifyWebhookMatch) {
+      if (request.method !== "POST") {
+        return json({ ok: false, error: "method_not_allowed" }, 405, {
+          allow: "POST",
+        });
+      }
+      return handleIdentifyWebhook(request, env, identifyWebhookMatch[1]);
+    }
 
     if (url.pathname === "/health") {
       if (request.method !== "GET") {
@@ -296,6 +422,78 @@ export default {
       return handleAdminCreateAccount(request, env);
     }
 
+    if (url.pathname === "/admin/defaults") {
+      if (request.method !== "POST") {
+        return json({ ok: false, error: "method_not_allowed" }, 405, {
+          allow: "POST",
+        });
+      }
+      return handleAdminSaveDefaults(request, env);
+    }
+
+    if (url.pathname === "/admin/identify") {
+      if (request.method !== "POST") {
+        return json({ ok: false, error: "method_not_allowed" }, 405, {
+          allow: "POST",
+        });
+      }
+      return handleAdminIdentify(request, env);
+    }
+
+    const identifyReadMatch = /^\/admin\/identify\/([^/]+)$/.exec(url.pathname);
+    if (identifyReadMatch) {
+      if (request.method !== "GET") {
+        return json({ ok: false, error: "method_not_allowed" }, 405, {
+          allow: "GET",
+        });
+      }
+      return handleAdminIdentifyRead(request, env, identifyReadMatch[1]);
+    }
+
+    const accountToggleMatch = /^\/admin\/accounts\/([^/]+)\/toggle$/.exec(
+      url.pathname,
+    );
+    if (accountToggleMatch) {
+      if (request.method !== "POST") {
+        return json({ ok: false, error: "method_not_allowed" }, 405, {
+          allow: "POST",
+        });
+      }
+      return handleAdminAccountToggle(request, env, accountToggleMatch[1]);
+    }
+
+
+    const accountRotateMatch = /^\/admin\/accounts\/([^/]+)\/rotate-queue-secret$/.exec(url.pathname);
+    if (accountRotateMatch) {
+      if (request.method !== "POST") return json({ ok: false, error: "method_not_allowed" }, 405, { allow: "POST" });
+      return handleAdminRotateQueueSecret(request, env, accountRotateMatch[1]);
+    }
+
+    const accountTestMatch = /^\/admin\/accounts\/([^/]+)\/test$/.exec(
+      url.pathname,
+    );
+    if (accountTestMatch) {
+      if (request.method !== "POST") {
+        return json({ ok: false, error: "method_not_allowed" }, 405, {
+          allow: "POST",
+        });
+      }
+      return handleAdminAccountTest(request, env, accountTestMatch[1]);
+    }
+
+    const accountItemMatch = /^\/admin\/accounts\/([^/]+)$/.exec(url.pathname);
+    if (accountItemMatch) {
+      if (request.method === "PATCH") {
+        return handleAdminAccountPatch(request, env, accountItemMatch[1]);
+      }
+      if (request.method === "DELETE") {
+        return handleAdminAccountDelete(request, env, accountItemMatch[1]);
+      }
+      return json({ ok: false, error: "method_not_allowed" }, 405, {
+        allow: "PATCH, DELETE",
+      });
+    }
+
     const ackMatch = /^\/queue\/([^/]+)\/ack$/.exec(url.pathname);
     if (ackMatch) {
       if (request.method !== "POST") {
@@ -306,6 +504,20 @@ export default {
       const accountId = decodeAccountId(ackMatch[1]);
       if (!accountId) return json({ ok: false, error: "not_found" }, 404);
       return handleQueueAck(request, env, accountId);
+    }
+
+
+
+    const replyMatch = /^\/reply\/([^/]+)$/.exec(url.pathname);
+    if (replyMatch) {
+      if (request.method !== "POST") return json({ ok: false, error: "method_not_allowed" }, 405, { allow: "POST" });
+      return handleReply(request, env, decodeAccountId(replyMatch[1]));
+    }
+
+    const relayMatch = /^\/relay\/([^/]+)$/.exec(url.pathname);
+    if (relayMatch) {
+      if (request.method !== "POST") return json({ ok: false, error: "method_not_allowed" }, 405, { allow: "POST" });
+      return handleRelay(request, env, decodeAccountId(relayMatch[1]));
     }
 
     const queueMatch = /^\/queue\/([^/]+)$/.exec(url.pathname);

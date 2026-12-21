@@ -1,5 +1,5 @@
 export const SERVICE_NAME = "muse-tg-wake";
-export const VERSION = "2.5.0";
+export const VERSION = "3.8.0";
 
 /** 每个账号一个独立 DO 实例；DO 名称由 account_id 派生，保证队列/去重/冷却/重试按账号隔离。 */
 export const DO_NAME_PREFIX = "muse-tg-wake:account:";
@@ -15,8 +15,35 @@ export const RECENT_BATCH_MAX = 20;
 export const SEEN_TTL_MS = 48 * 60 * 60 * 1000;
 export const SEEN_MAX = 5000;
 
+/** v2.7 识别码临时区有效期：10 分钟。 */
+export const IDENTIFY_TTL_MS = 10 * 60 * 1000;
+
 /** account_id 只允许小写字母、数字、下划线、连字符；用于路径段与 Secret 后缀推导。 */
 export const ACCOUNT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
+
+/**
+ * v3.1：识别码只允许 [A-Za-z0-9_-]。Telegram 的 /start 深链参数不接受点号，
+ * 原 `<account_id>.id_<hex>` 中的点号会让参数被丢弃，导致自动回填失效。
+ * 新格式为 `<account_id>-id_<hex>`，仅用连字符/下划线分隔，深链可完整传递。
+ */
+export const IDENTIFY_CODE_RE = /^[A-Za-z0-9_-]{4,128}$/;
+
+/** 生成识别码：随机段自带 id_ 前缀，便于从尾部稳定解析 account_id。 */
+export function makeIdentifyCode(accountId, randomPart) {
+  return `${accountId}-${randomPart}`;
+}
+
+/**
+ * 从识别码解析 account_id：匹配尾部 `-id_<hex>` 之前的段。
+ * 由于 account_id 自身可含 `-`/`_`，用「末端固定标记 + 贪婪前缀」避免歧义；
+ * 解析不出合法 account_id 时返回空串，由调用方按既有约定拒绝。
+ */
+export function accountIdFromIdentifyCode(code) {
+  if (typeof code !== "string") return "";
+  const match = /^(.+)-id_([0-9a-f]{4,128})$/.exec(code);
+  const accountId = match ? match[1] : "";
+  return ACCOUNT_ID_RE.test(accountId) ? accountId : "";
+}
 
 export const DEFAULT_CONFIG = Object.freeze({
   debounceMs: 9000,
@@ -31,6 +58,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   callbackAnswerTimeoutMs: 3000,
   typingTimeoutMs: 3000,
   presenceTtlMs: 30000,
+  fallbackMailMs: 90000,
 });
 
 function clamp(value, min, max) {
@@ -90,6 +118,13 @@ export function loadConfig(env = {}) {
     3600000,
   );
 
+  // v3.7 延迟邮件兜底：在线跳过邮件的批次若超时未 ack，补发唤醒邮件。
+  const fallbackMailMs = clamp(
+    intFromEnv(env, "FALLBACK_MAIL_MS", DEFAULT_CONFIG.fallbackMailMs),
+    30000,
+    600000,
+  );
+
   return {
     debounceMs,
     maxDebounceMs,
@@ -103,6 +138,7 @@ export function loadConfig(env = {}) {
     callbackAnswerTimeoutMs: DEFAULT_CONFIG.callbackAnswerTimeoutMs,
     typingTimeoutMs: DEFAULT_CONFIG.typingTimeoutMs,
     presenceTtlMs,
+    fallbackMailMs,
   };
 }
 

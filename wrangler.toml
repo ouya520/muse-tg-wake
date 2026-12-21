@@ -1,3 +1,5 @@
+# WARNING: template for NEW deployments only. DO NOT wrangler deploy over an existing
+# production worker: ACCOUNTS_JSON=[] below would wipe configured accounts.
 name = "muse-tg-wake"
 main = "src/index.js"
 compatibility_date = "2025-05-01"

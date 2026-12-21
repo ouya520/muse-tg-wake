@@ -528,3 +528,288 @@ export async function sendChatAction(
     clearTimeout(timer);
   }
 }
+
+/**
+ * v2.7：从 update 中提取 /start <code> 深链识别码。
+ * 只认 message.text 开头的 bot_command；没有码一律返回 null。
+ */
+export function extractStartCode(update) {
+  const message = update && typeof update === "object" ? update.message : null;
+  if (!message || typeof message.text !== "string") return null;
+  // v3.1：识别码只用 [A-Za-z0-9_-]（点号会被 Telegram /start 深链参数丢弃）。
+  const match = /^\/start(?:@[A-Za-z0-9_]+)?\s+([A-Za-z0-9_-]{4,128})$/.exec(
+    message.text.trim(),
+  );
+  return match ? match[1] : null;
+}
+
+/** 从带码 /start 消息中取出 user_id / chat_id，供识别临时区记录。 */
+export function startIdentityFromUpdate(update) {
+  const code = extractStartCode(update);
+  if (!code) return null;
+  const message = update?.message;
+  const userId = message?.from?.id;
+  const chatId = message?.chat?.id;
+  const validId = (value) =>
+    (typeof value === "number" && Number.isFinite(value)) ||
+    (typeof value === "string" && /^-?\d{1,20}$/.test(value));
+  if (!validId(userId) || !validId(chatId)) return null;
+  return { code, user_id: String(userId), chat_id: String(chatId) };
+}
+
+/**
+ * 校验 Bot：调用 Telegram getMe。只返回公开字段与规范化错误码，
+ * 绝不把 bot_token 写入返回值、错误或日志。
+ */
+export async function getMe(
+  token,
+  { fetchImpl = globalThis.fetch, timeoutMs = 5000 } = {},
+) {
+  if (typeof token !== "string" || token.trim() === "") {
+    return { ok: false, error: "bot_token_missing" };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchImpl(
+      `https://api.telegram.org/bot${token}/getMe`,
+      { method: "GET", signal: controller.signal },
+    );
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+    if (
+      !response ||
+      !response.ok ||
+      !data ||
+      data.ok !== true ||
+      !data.result ||
+      typeof data.result !== "object"
+    ) {
+      return {
+        ok: false,
+        error: "getme_failed",
+        http_status: response?.status ?? 0,
+      };
+    }
+    const result = data.result;
+    if (
+      typeof result.username !== "string" ||
+      !/^[A-Za-z0-9_]{3,32}$/.test(result.username)
+    ) {
+      return { ok: false, error: "getme_invalid_username" };
+    }
+    return {
+      ok: true,
+      bot: {
+        id: result.id ?? null,
+        username: result.username,
+        first_name:
+          typeof result.first_name === "string"
+            ? result.first_name.slice(0, 100)
+            : null,
+      },
+    };
+  } catch {
+    return { ok: false, error: "getme_network_error" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 发一条 Telegram 测试文本消息；错误只返回规范化码，不含 Token。 */
+export async function sendTextMessage(
+  token,
+  chatId,
+  text,
+  { fetchImpl = globalThis.fetch, timeoutMs = 5000 } = {},
+) {
+  if (
+    typeof token !== "string" ||
+    token.trim() === "" ||
+    chatId === undefined ||
+    chatId === null ||
+    String(chatId) === ""
+  ) {
+    return { ok: false, error: "telegram_config_missing" };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchImpl(
+      `https://api.telegram.org/bot${token}/sendMessage`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text,
+          disable_web_page_preview: true,
+        }),
+        signal: controller.signal,
+      },
+    );
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+    if (!response || !response.ok || !data || data.ok !== true) {
+      return {
+        ok: false,
+        error: "send_message_failed",
+        http_status: response?.status ?? 0,
+      };
+    }
+    return { ok: true, message_id: data.result?.message_id ?? null };
+  } catch {
+    return { ok: false, error: "send_message_network_error" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * v2.8：设置 Bot Webhook（编辑账号改 bot_token 时复用）。
+ * 只返回规范化的成功/失败码，绝不把 token 写入返回值或错误。
+ */
+export async function setTelegramWebhook(
+  token,
+  {
+    url,
+    secretToken,
+    allowedUpdates,
+    fetchImpl = globalThis.fetch,
+    timeoutMs = 5000,
+  } = {},
+) {
+  if (
+    typeof token !== "string" || token.trim() === "" ||
+    typeof url !== "string" || !url
+  ) {
+    return { ok: false, error: "telegram_config_missing" };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchImpl(
+      `https://api.telegram.org/bot${token}/setWebhook`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          url,
+          secret_token: secretToken,
+          allowed_updates: Array.isArray(allowedUpdates)
+            ? allowedUpdates
+            : ["message", "callback_query"],
+        }),
+        signal: controller.signal,
+      },
+    );
+    let data = null;
+    try { data = await response.json(); } catch { data = null; }
+    if (!response?.ok || !data || data.ok !== true) {
+      return {
+        ok: false,
+        error: "telegram_setwebhook_failed",
+        http_status: response?.status ?? 0,
+        telegram_description:
+          typeof data?.description === "string"
+            ? data.description.slice(0, 200)
+            : null,
+      };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: "telegram_request_failed" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** v2.8：删除 Bot Webhook（删除账号时调用）。 */
+export async function deleteTelegramWebhook(
+  token,
+  { fetchImpl = globalThis.fetch, timeoutMs = 5000 } = {},
+) {
+  if (typeof token !== "string" || token.trim() === "") {
+    return { ok: false, error: "telegram_config_missing" };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchImpl(
+      `https://api.telegram.org/bot${token}/deleteWebhook`,
+      { method: "POST", headers: { "content-type": "application/json" }, body: "{}", signal: controller.signal },
+    );
+    let data = null;
+    try { data = await response.json(); } catch { data = null; }
+    if (!response?.ok || !data || data.ok !== true) {
+      return {
+        ok: false,
+        error: "telegram_deletewebhook_failed",
+        http_status: response?.status ?? 0,
+        telegram_description:
+          typeof data?.description === "string"
+            ? data.description.slice(0, 200)
+            : null,
+      };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: "telegram_request_failed" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * v3.0：读取 Bot 当前 Webhook 信息，用于在临时识别 Webhook 接管前保存原地址。
+ * getWebhookInfo 不返回 secret_token，恢复时需从账号配置推导。
+ */
+export async function getTelegramWebhookInfo(
+  token,
+  { fetchImpl = globalThis.fetch, timeoutMs = 5000 } = {},
+) {
+  if (typeof token !== "string" || token.trim() === "") {
+    return { ok: false, error: "telegram_config_missing" };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchImpl(
+      `https://api.telegram.org/bot${token}/getWebhookInfo`,
+      { method: "GET", signal: controller.signal },
+    );
+    let data = null;
+    try { data = await response.json(); } catch { data = null; }
+    if (!response?.ok || !data || data.ok !== true || !data.result) {
+      return {
+        ok: false,
+        error: "telegram_getwebhookinfo_failed",
+        http_status: response?.status ?? 0,
+      };
+    }
+    const info = data.result;
+    return {
+      ok: true,
+      url: typeof info.url === "string" ? info.url : "",
+      allowed_updates: Array.isArray(info.allowed_updates)
+        ? info.allowed_updates
+        : null,
+      pending_update_count:
+        typeof info.pending_update_count === "number"
+          ? info.pending_update_count
+          : null,
+    };
+  } catch {
+    return { ok: false, error: "telegram_request_failed" };
+  } finally {
+    clearTimeout(timer);
+  }
+}

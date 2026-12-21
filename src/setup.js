@@ -8,6 +8,7 @@ import {
 } from "./config.js";
 import { ACCOUNT_HEADER } from "./durable-object.js";
 import { authorizeAdmin, getAdminAuthConfig } from "./admin.js";
+import { hasAdminCredentials, loginResponse } from "./login.js";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -338,6 +339,10 @@ export async function handleSetupPage(
 ) {
   const auth = await authorizeAdmin(request, env, { fetchImpl, now });
   if (!auth.ok) {
+    // v2.6：与 /admin 一致，无凭证时返回 HTML 登录页；凭证错误仍为 JSON。
+    if (auth.status === 401 && !hasAdminCredentials(request)) {
+      return loginResponse("/setup", auth.status);
+    }
     return json({ ok: false, error: auth.error }, auth.status);
   }
   const report = await buildSetupReport(env, { now });

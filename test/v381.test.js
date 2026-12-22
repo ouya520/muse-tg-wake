@@ -154,7 +154,7 @@ test("v3.8.1 /relay and /reply reject chunked bodies over 16KB with 413", async 
 
 test("v3.8.1 install.sh ack_batch only advances cursor on HTTP 200", () => {
   const s = readFileSync(installScript, "utf8");
-  assert.match(s, /curl -sS -o \/dev\/null -w '%\{http_code\}' -X POST "\$WORKER_URL\/queue\/\$ACCOUNT\/ack"/);
+  assert.match(s, /curl_auth -sS -o \/dev\/null -w '%\{http_code\}' -X POST "\$WORKER_URL\/queue\/\$ACCOUNT\/ack"/);
   assert.match(s, /if \[ "\$code" = "200" \]; then\s*\n\s*printf '%s' "\$id" > "\$CURSOR_FILE"/);
   assert.match(s, /cursor not advanced, will retry/);
   // The unconditional cursor write after ack in process_item is gone:

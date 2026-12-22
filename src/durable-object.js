@@ -16,6 +16,7 @@ import {
 } from "./telegram.js";
 
 export const ACCOUNT_HEADER = "x-muse-account-id";
+export const RELAY_HEADER = "x-muse-relay-source";
 
 export function createInitialState() {
   return {
@@ -30,6 +31,9 @@ export function createInitialState() {
     force_flush: false,
     stop_seq: 0,
     stop_acked_seq: 0,
+    stop_formed_seq: 0,
+    relay_timestamps: [],
+    relay_dedup: [],
     sent_batches: [],
     dead_letters: [],
     recent_batches: [],
@@ -54,6 +58,8 @@ function hydrateState(raw) {
     dead_letters: Array.isArray(raw.dead_letters) ? raw.dead_letters : [],
     recent_batches: Array.isArray(raw.recent_batches) ? raw.recent_batches : [],
     identify_codes: Array.isArray(raw.identify_codes) ? raw.identify_codes : [],
+    relay_timestamps: Array.isArray(raw.relay_timestamps) ? raw.relay_timestamps : [],
+    relay_dedup: Array.isArray(raw.relay_dedup) ? raw.relay_dedup : [],
   };
 }
 
@@ -118,12 +124,14 @@ export function computeNextAlarm(state, now, fallbackMailMs = 90000) {
       batch.mail_skipped_presence &&
       !batch.acked &&
       !batch.email_sent &&
-      !batch.stop &&
       !batch.fallback_queued_at &&
       typeof batch.created_ts === "number"
     ) {
-      candidates.push(Math.max(batch.created_ts + fallbackMailMs, batch.fallback_retry_at || 0, now));
+      candidates.push(Math.max(batch.created_ts + (batch.stop ? Math.min(fallbackMailMs, 30000) : fallbackMailMs), batch.fallback_retry_at || 0, now));
     }
+  }
+  for (const dead of state.dead_letters || []) {
+    if (dead.stop && dead.text && typeof dead.next_replay_at === "number") candidates.push(Math.max(dead.next_replay_at, now));
   }
   return candidates.length ? Math.min(...candidates) : null;
 }
@@ -240,7 +248,7 @@ export class WakeCoordinator {
     if (state.pending.length === 0) return false;
     const accountId = state.account_id || this.accountId;
     if (!accountId) return false;
-    const stopPending = state.stop_seq > state.stop_acked_seq;
+    const stopPending = state.stop_seq > Math.max(state.stop_acked_seq, state.stop_formed_seq || 0);
     const stopSeq = state.stop_seq;
     const batches = buildBatches(state.pending, {
       accountId,
@@ -255,12 +263,13 @@ export class WakeCoordinator {
     // 在线（now - last_presence_at <= PRESENCE_TTL_MS）则跳过发邮件，批次只进队列，
     // 标记 mail_skipped_presence=true；跳过不算发送失败，不重试、不占冷却。
     const skipMail = this._isOnline(state, now);
-    if (skipMail) {
-      if (stopPending) {
-        state.stop_acked_seq = Math.max(state.stop_acked_seq, stopSeq);
-      }
-    } else {
-      state.outbox.push(...batches);
+    if (stopPending) state.stop_formed_seq = Math.max(state.stop_formed_seq || 0, stopSeq);
+    if (!skipMail) {
+      if (stopPending && state.outbox.length > 0) {
+        // /stop 插队：不打断已租约发送的队首，其余排在最前。
+        const headInFlight = (state.outbox[0].attempts ?? 0) > 0 && (state.outbox[0].next_attempt_at ?? 0) > now;
+        state.outbox.splice(headInFlight ? 1 : 0, 0, ...batches);
+      } else state.outbox.push(...batches);
     }
 
     // 保留最近 20 个已聚合批次供队列拉取接口读取；邮件发送路径不依赖该记录。
@@ -275,6 +284,7 @@ export class WakeCoordinator {
         part: batch.part,
         total: batch.total,
         stop: Boolean(batch.stop),
+        stop_seq: batch.stop_seq ?? 0,
         message_ids: batch.message_ids ?? [],
         email_sent: false,
         email_sent_at: null,
@@ -292,20 +302,22 @@ export class WakeCoordinator {
     return true;
   }
 
-  async _ingest(update, now) {
-    return this._exclusive(async () => {
+  async _ingest(update, now, relaySource = null, ctx = null) {
+    const outcome = await this._exclusive(async () => {
       const account = this._resolveAccount();
-      if (!account) return "unknown_account";
-      if (!account.enabled) return "account_disabled";
+      if (!account) return { result: "unknown_account" };
+      if (!account.enabled) return { result: "account_disabled" };
 
       const parsed = parseUpdate(update, {
         allowedUserId: account.allowed_user_id,
         allowedChatIds: account.allowed_chat_ids,
         receivedAt: now,
+        relaySource,
+        botUsername: account.bot_username || "",
       });
       if (parsed.status !== "ok") {
         // 非白名单 / 非允许类型：不读写存储、不发邮件、不调度 alarm。
-        return parsed.status;
+        return { result: parsed.status };
       }
 
       const state = await this._load();
@@ -315,36 +327,18 @@ export class WakeCoordinator {
         (entry) => entry && typeof entry.at === "number" && now - entry.at <= SEEN_TTL_MS,
       );
       if (state.seen.some((entry) => entry.id === updateId)) {
-        return "duplicate";
+        return { result: "duplicate" };
       }
 
       const event = parsed.event;
-
-      // 秒回 typing：secret + 双白名单校验通过后立即触发；
-      // 未配置本账号 Bot Token 时跳过；任何失败都不影响后续入队与发信。
-      if (
-        account.bot_token &&
-        event.chat_id !== undefined &&
-        event.chat_id !== null
-      ) {
-        try {
-          await sendChatAction(account.bot_token, event.chat_id, {
-            fetchImpl: this.deps.fetch,
-            timeoutMs: this.config.typingTimeoutMs,
-            action: "typing",
-          });
-        } catch {
-          // typing 失败静默忽略，绝不阻塞入队。
-        }
-      }
-
-      // 可选能力：本账号配置了 Bot Token 时立即应答 callback，避免客户端转圈。
-      // 未配置 Token 时跳过，点击事件仍然正常合并进唤醒邮件。
-      if (event.kind === "callback" && account.bot_token && event.callback?.id) {
-        await answerCallbackQuery(account.bot_token, event.callback.id, {
-          fetchImpl: this.deps.fetch,
-          timeoutMs: this.config.callbackAnswerTimeoutMs,
-        });
+      if (relaySource) {
+        state.relay_timestamps = (state.relay_timestamps || []).filter((t) => now - t < 60000);
+        state.relay_dedup = (state.relay_dedup || []).filter((d) => d && now - d.at < 60000);
+        const dedupKey = `${relaySource}:${event.chat_id}:${event.content}`;
+        if (state.relay_dedup.some((d) => d.key === dedupKey)) return { result: "relay_duplicate" };
+        if (state.relay_timestamps.length >= 10) return { result: "relay_rate_limited" };
+        state.relay_timestamps.push(now);
+        state.relay_dedup.push({ key: dedupKey, at: now });
       }
 
       state.account_id = account.account_id;
@@ -365,8 +359,23 @@ export class WakeCoordinator {
 
       await this._save(state);
       await this._schedule(state, now);
-      return "accepted";
+      return { result: "accepted", account, event };
     });
+    // v3.9 M10: typing/callback 外部请求移出 _exclusive 锁，持久化后执行。
+    if (outcome.result === "accepted" && outcome.account?.bot_token && !relaySource) {
+      const { account, event } = outcome;
+      const sideEffects = (async () => {
+        if (event.chat_id !== undefined && event.chat_id !== null) {
+          try { await sendChatAction(account.bot_token, event.chat_id, { fetchImpl: this.deps.fetch, timeoutMs: this.config.typingTimeoutMs, action: "typing" }); } catch {}
+        }
+        if (event.kind === "callback" && event.callback?.id) {
+          try { await answerCallbackQuery(account.bot_token, event.callback.id, { fetchImpl: this.deps.fetch, timeoutMs: this.config.callbackAnswerTimeoutMs }); } catch {}
+        }
+      })();
+      if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(sideEffects);
+      else await sideEffects;
+    }
+    return outcome.result;
   }
 
   async _processAlarm(now) {
@@ -397,7 +406,6 @@ export class WakeCoordinator {
       }
 
       if (
-        state.outbox.length === 0 &&
         state.pending.length > 0 &&
         this._canFlushPending(state, now)
       ) {
@@ -405,6 +413,19 @@ export class WakeCoordinator {
         await this._save(state);
       }
 
+      // v3.9 M3: /stop 死信保留 text，10 分钟后重放（同 batch_id 去重）。
+      let deadReplayed = false;
+      state.dead_letters = state.dead_letters.filter((dead) => {
+        if (dead.stop && dead.text && typeof dead.next_replay_at === "number" && now >= dead.next_replay_at && !state.outbox.some((i) => i.batch_id === dead.batch_id)) {
+          const recent = state.recent_batches.find((b) => b.batch_id === dead.batch_id);
+          if (recent?.acked) { state.stop_acked_seq = Math.max(state.stop_acked_seq, dead.stop_seq ?? 0); return false; }
+          state.outbox.unshift({ batch_id: dead.batch_id, account_id: dead.account_id, subject: dead.subject, text: dead.text, created_at: dead.created_at, created_ts: dead.created_ts, part: dead.part ?? 1, total: dead.total ?? 1, stop: true, stop_seq: dead.stop_seq ?? 0, message_ids: dead.message_ids ?? [], attempts: 0, next_attempt_at: now, fallback: true });
+          deadReplayed = true;
+          return false;
+        }
+        return true;
+      });
+      if (deadReplayed) await this._save(state);
       // v3.7：跳过邮件的批次超时未 ack -> 入 outbox 补发（同 batch_id，拉取端去重）。
       let fallbackQueued = false;
       for (const batch of state.recent_batches) {
@@ -412,10 +433,9 @@ export class WakeCoordinator {
           batch.mail_skipped_presence &&
           !batch.acked &&
           !batch.email_sent &&
-          !batch.stop &&
           !batch.fallback_queued_at &&
           typeof batch.created_ts === "number" &&
-          now - batch.created_ts >= this.config.fallbackMailMs &&
+          now - batch.created_ts >= (batch.stop ? Math.min(this.config.fallbackMailMs, 30000) : this.config.fallbackMailMs) &&
           now >= (batch.fallback_retry_at || 0) &&
           !state.outbox.some((item) => item.batch_id === batch.batch_id)
         ) {
@@ -430,8 +450,8 @@ export class WakeCoordinator {
             created_ts: batch.created_ts,
             part: batch.part ?? 1,
             total: batch.total ?? 1,
-            stop: false,
-            stop_seq: 0,
+            stop: Boolean(batch.stop),
+            stop_seq: batch.stop_seq ?? 0,
             message_ids: batch.message_ids ?? [],
             attempts: 0,
             next_attempt_at: now,
@@ -526,6 +546,15 @@ export class WakeCoordinator {
           state.dead_letters.push({
             batch_id: head.batch_id,
             subject: head.subject,
+            text: head.text,
+            account_id: head.account_id,
+            created_at: head.created_at,
+            created_ts: head.created_ts,
+            part: head.part ?? 1,
+            total: head.total ?? 1,
+            stop: Boolean(head.stop),
+            stop_seq: head.stop_seq ?? 0,
+            next_replay_at: head.stop ? finishedAt + 10 * 60 * 1000 : null,
             attempts: head.attempts,
             error: head.last_error,
             failed_at: finishedAt,
@@ -617,6 +646,7 @@ export class WakeCoordinator {
       if (!target.acked) {
         target.acked = true;
         target.acked_at = now;
+        if (target.stop && (target.stop_seq ?? 0) > 0) state.stop_acked_seq = Math.max(state.stop_acked_seq, target.stop_seq);
         await this._save(state);
         await this._schedule(state, now);
       }
@@ -942,9 +972,10 @@ export class WakeCoordinator {
     });
   }
 
-  async fetch(request) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const isIngest = request.method === "POST" && url.pathname === "/ingest";
+    const isIngestRelay = request.method === "POST" && url.pathname === "/ingest-relay";
     const isQueue = request.method === "GET" && url.pathname === "/queue";
     const isAck = request.method === "POST" && url.pathname === "/ack";
     const isPresence = request.method === "POST" && url.pathname === "/presence";
@@ -963,6 +994,7 @@ export class WakeCoordinator {
       request.method === "POST" && url.pathname === "/identify/restore-done";
     if (
       !isIngest &&
+      !isIngestRelay &&
       !isQueue &&
       !isAck &&
       !isPresence &&
@@ -1018,7 +1050,11 @@ export class WakeCoordinator {
       return Response.json({ ok: false, error: "bad_update" }, { status: 400 });
     }
 
-    const result = await this._ingest(update, this.deps.now());
+    const relaySource = isIngestRelay ? request.headers.get(RELAY_HEADER) : null;
+    if (isIngestRelay && !(relaySource && /^[a-z0-9][a-z0-9_-]{0,23}$/.test(relaySource))) {
+      return Response.json({ ok: false, error: "bad_relay_source" }, { status: 400 });
+    }
+    const result = await this._ingest(update, this.deps.now(), relaySource, ctx || this.state?.ctx || null);
     return Response.json({ ok: true, result }, { status: 200 });
   }
 

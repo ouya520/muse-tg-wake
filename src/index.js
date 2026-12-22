@@ -6,7 +6,10 @@ import {
   loadAccounts,
   summarizeAccounts,
 } from "./config.js";
-import { ACCOUNT_HEADER, WakeCoordinator } from "./durable-object.js";
+import { ACCOUNT_HEADER, RELAY_HEADER, WakeCoordinator } from "./durable-object.js";
+import { readBodyLimited, readJsonLimited as readJsonLimitedImpl } from "./body.js";
+import { fitContentWithMarker } from "./text.js";
+import { accountIdFromIdentifyCode } from "./config.js";
 import {
   handleAdminAccountDelete,
   handleAdminAccountPatch,
@@ -38,7 +41,7 @@ function json(data, status = 200, extraHeaders = {}) {
 }
 
 /** 向指定账号 DO 发一个内部 POST；调用方负责校验 WAKE_DO 存在。 */
-async function postToDo(env, accountId, path, payload) {
+async function postToDo(env, accountId, path, payload, relaySource = null) {
   const namespace = env.WAKE_DO;
   const stub = namespace.get(namespace.idFromName(doNameForAccount(accountId)));
   return stub.fetch(
@@ -47,6 +50,7 @@ async function postToDo(env, accountId, path, payload) {
       headers: {
         "content-type": "application/json",
         [ACCOUNT_HEADER]: accountId,
+        ...(relaySource ? { [RELAY_HEADER]: relaySource } : {}),
       },
       body: JSON.stringify(payload),
     }),
@@ -82,12 +86,9 @@ async function handleWebhook(request, env, accountId) {
     return json({ ok: false, error: "unauthorized" }, 401);
   }
 
-  let body;
-  try {
-    body = await request.text();
-  } catch {
-    return json({ ok: false, error: "bad_request" }, 400);
-  }
+  const read = await readBodyLimited(request, 512 * 1024);
+  if (!read.ok) return json({ ok: false, error: read.status === 413 ? "payload_too_large" : "bad_request" }, read.status);
+  const body = read.text;
 
   const namespace = env?.WAKE_DO;
   if (
@@ -107,7 +108,8 @@ async function handleWebhook(request, env, accountId) {
     parsedUpdate = null;
   }
   const identity = startIdentityFromUpdate(parsedUpdate);
-  if (identity) {
+  // M6: only <account_id>-id_<36hex> for this account is identification; plain /start <arg> flows normally.
+  if (identity && accountIdFromIdentifyCode(identity.code) === accountId && /-id_[0-9a-f]{36}$/.test(identity.code)) {
     try {
       await postToDo(env, accountId, "/identify/claim", identity);
     } catch {
@@ -216,12 +218,9 @@ async function handleQueueAck(request, env, accountId) {
   const auth = await authorizeQueue(request, env, accountId);
   if (auth.error) return auth.error;
 
-  let body;
-  try {
-    body = await request.text();
-  } catch {
-    return json({ ok: false, error: "bad_request" }, 400);
-  }
+  const read = await readBodyLimited(request, 16384);
+  if (!read.ok) return json({ ok: false, error: read.status === 413 ? "payload_too_large" : "bad_request" }, read.status);
+  const body = read.text;
 
   const namespace = getNamespace(env);
   if (!namespace) {
@@ -257,6 +256,8 @@ async function handleQueueAck(request, env, accountId) {
 async function handlePresence(request, env, accountId) {
   const auth = await authorizeQueue(request, env, accountId);
   if (auth.error) return auth.error;
+  const read = await readBodyLimited(request, 1024);
+  if (!read.ok) return json({ ok: false, error: read.status === 413 ? "payload_too_large" : "bad_request" }, read.status);
 
   const namespace = getNamespace(env);
   if (!namespace) {
@@ -301,36 +302,14 @@ export const RELAY_BODY_LIMIT_BYTES = 16384;
  * Returns { ok:true, body } | { ok:false, status:400|413 }.
  */
 export async function readJsonLimited(request, limit = RELAY_BODY_LIMIT_BYTES) {
-  const declared = Number(request.headers.get("content-length") || 0);
-  if (declared > limit) return { ok: false, status: 413 };
-  if (!request.body) return { ok: false, status: 400 };
-  const reader = request.body.getReader();
-  const chunks = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > limit) {
-        try { await reader.cancel(); } catch {}
-        return { ok: false, status: 413 };
-      }
-      chunks.push(value);
-    }
-  } catch {
-    return { ok: false, status: 400 };
-  }
-  const buf = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) { buf.set(chunk, offset); offset += chunk.byteLength; }
-  try {
-    return { ok: true, body: JSON.parse(new TextDecoder().decode(buf)) };
-  } catch {
-    return { ok: false, status: 400 };
-  }
+  return readJsonLimitedImpl(request, limit);
 }
 
+function parseChatId(value) {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value !== 0) return value;
+  if (typeof value === "string" && /^-?\d{1,20}$/.test(value.trim())) { const n = Number(value.trim()); return Number.isSafeInteger(n) && n !== 0 ? n : null; }
+  return null;
+}
 function clampHops(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return 0;
@@ -343,11 +322,12 @@ async function broadcastReply(env, accountId, chatId, text, hops) {
   const targets = loadAccounts(env).accounts
     .filter((a) => a.enabled && a.account_id !== accountId)
     .map((a) => resolveAccount(env, a.account_id))
-    .filter((a) => a && a.allowed_chat_ids && [...a.allowed_chat_ids].map(Number).includes(chatId));
+    .filter((a) => a && a.allowed_chat_ids && [...a.allowed_chat_ids].includes(String(chatId)));
   const relayed = [];
   for (const target of targets) {
-    const update = { update_id: -(Math.floor(Math.random() * 2 ** 31) + 1), message: { message_id: 0, date: Math.floor(Date.now() / 1000), chat: { id: chatId, type: chatId < 0 ? "supergroup" : "private" }, from: { id: Number(target.allowed_user_id), is_bot: false, first_name: accountId }, text: `[群广播·${accountId} 的回复·hops=${hops + 1}] ${text.slice(0, 3500)}` } };
-    try { const resp = await postToDo(env, target.account_id, "/ingest", update); if (resp.ok) relayed.push(target.account_id); } catch {}
+    const rand = new Uint32Array(1); crypto.getRandomValues(rand);
+    const update = { update_id: -(rand[0] % 2147483647 + 1), message: { message_id: 0, date: Math.floor(Date.now() / 1000), chat: { id: chatId, type: "supergroup" }, from: { id: 0, is_bot: true, first_name: accountId, username: accountId }, text: fitContentWithMarker(`[群广播·${accountId} 的回复·hops=${hops + 1}] ${text}`, 3500, text.length) } };
+    try { const resp = await postToDo(env, target.account_id, "/ingest-relay", update, accountId); if (resp.ok) { const d = await resp.json().catch(() => ({})); if (!d.result || d.result === "accepted") relayed.push(target.account_id); } } catch {}
   }
   return relayed;
 }
@@ -359,12 +339,12 @@ async function handleRelay(request, env, accountId) {
   const parsed = await readJsonLimited(request);
   if (!parsed.ok) return json({ ok: false, error: parsed.status === 413 ? "payload_too_large" : "bad_request" }, parsed.status);
   const body = parsed.body;
-  const chatId = Number(body?.chat_id);
+  const chatId = parseChatId(body?.chat_id);
   const text = typeof body?.text === "string" ? body.text.trim() : "";
   const hops = clampHops(body?.hops);
-  if (!Number.isFinite(chatId) || !text) return json({ ok: false, error: "bad_request" }, 400);
+  if (chatId === null || !text) return json({ ok: false, error: "bad_request" }, 400);
   if (!(chatId < 0)) return json({ ok: true, relayed: [], reason: "private_not_broadcast" }, 200);
-  if (![...auth.account.allowed_chat_ids].map(Number).includes(chatId)) return json({ ok: false, error: "chat_not_allowed" }, 403);
+  if (![...auth.account.allowed_chat_ids].includes(String(chatId))) return json({ ok: false, error: "chat_not_allowed" }, 403);
   if (hops >= 3) return json({ ok: true, relayed: [], reason: "hop_limit" }, 200);
   if (!getNamespace(env)) return json({ ok: false, error: "server_misconfigured" }, 500);
   const relayed = await broadcastReply(env, accountId, chatId, text, hops);
@@ -381,12 +361,12 @@ async function handleReply(request, env, accountId) {
   const parsed = await readJsonLimited(request);
   if (!parsed.ok) return json({ ok: false, error: parsed.status === 413 ? "payload_too_large" : "bad_request" }, parsed.status);
   const body = parsed.body;
-  const chatId = Number(body?.chat_id);
+  const chatId = parseChatId(body?.chat_id);
   const text = typeof body?.text === "string" ? body.text.trim() : "";
   const hops = clampHops(body?.hops);
-  if (!Number.isFinite(chatId) || !text) return json({ ok: false, error: "bad_request" }, 400);
-  if (![...auth.account.allowed_chat_ids].map(Number).includes(chatId)) return json({ ok: false, error: "chat_not_allowed" }, 403);
-  const sent = await sendTextMessage(auth.account.bot_token, chatId, text.slice(0, 4096));
+  if (chatId === null || !text) return json({ ok: false, error: "bad_request" }, 400);
+  if (![...auth.account.allowed_chat_ids].includes(String(chatId))) return json({ ok: false, error: "chat_not_allowed" }, 403);
+  const sent = await sendTextMessage(auth.account.bot_token, chatId, fitContentWithMarker(text, 4096, text.length));
   if (!sent.ok) return json({ ok: false, error: sent.error }, 502);
   const relayed = hops >= 3 ? [] : await broadcastReply(env, accountId, chatId, text, hops);
   return json({ ok: true, message_id: sent.message_id, relayed }, 200);
@@ -404,26 +384,29 @@ export const RATE_LIMITS = {
   identify: 30,
   relay: 300,
   reply: 300,
+  queue: 120,
+  presence: 120,
+  ack: 120,
+  webhook: 600,
 };
 const rateBuckets = new Map();
 
-export function checkRateLimit(request, group, now = Date.now()) {
+export function checkRateLimit(request, group, now = Date.now(), accountId = "") {
   const limit = RATE_LIMITS[group];
   if (!limit) return true;
-  const ip =
-    request.headers.get("cf-connecting-ip") ||
-    (request.headers.get("x-forwarded-for") || "").split(",")[0].trim() ||
-    "unknown";
-  const key = `${group}:${ip}`;
+  const ip = request.headers.get("cf-connecting-ip") || "unknown";
+  const key = `${group}:${accountId}:${ip}`;
   const windowStart = Math.floor(now / 60000) * 60000;
   let bucket = rateBuckets.get(key);
   if (!bucket || bucket.windowStart !== windowStart) {
     bucket = { windowStart, count: 0 };
     rateBuckets.set(key, bucket);
-    if (rateBuckets.size > 10000) {
+    if (rateBuckets.size > 5000) {
       for (const [k, v] of rateBuckets) {
+        if (rateBuckets.size <= 5000) break;
         if (v.windowStart !== windowStart) rateBuckets.delete(k);
       }
+      while (rateBuckets.size > 5000) rateBuckets.delete(rateBuckets.keys().next().value);
     }
   }
   bucket.count += 1;
@@ -489,6 +472,14 @@ export default {
 
     if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
       if (!checkRateLimit(request, "admin")) return rateLimited();
+      if (["POST", "PATCH", "DELETE"].includes(request.method)) {
+        const origin = request.headers.get("origin");
+        if (origin && origin !== url.origin) return json({ ok: false, error: "origin_forbidden" }, 403);
+        const secFetchSite = request.headers.get("sec-fetch-site");
+        if (secFetchSite && !["same-origin", "same-site", "none"].includes(secFetchSite)) return json({ ok: false, error: "origin_forbidden" }, 403);
+        const ct = (request.headers.get("content-type") || "").toLowerCase();
+        if (!ct.includes("application/json")) return json({ ok: false, error: "unsupported_media_type" }, 415);
+      }
     }
 
     if (url.pathname === "/admin") {
@@ -590,6 +581,7 @@ export default {
       }
       const accountId = decodeAccountId(ackMatch[1]);
       if (!accountId) return json({ ok: false, error: "not_found" }, 404);
+      if (!checkRateLimit(request, "ack", Date.now(), accountId)) return rateLimited();
       return handleQueueAck(request, env, accountId);
     }
 
@@ -599,14 +591,18 @@ export default {
     if (replyMatch) {
       if (!checkRateLimit(request, "reply")) return rateLimited();
       if (request.method !== "POST") return json({ ok: false, error: "method_not_allowed" }, 405, { allow: "POST" });
-      return handleReply(request, env, decodeAccountId(replyMatch[1]));
+      const replyAccountId = decodeAccountId(replyMatch[1]);
+      if (!replyAccountId) return json({ ok: false, error: "not_found" }, 404);
+      return handleReply(request, env, replyAccountId);
     }
 
     const relayMatch = /^\/relay\/([^/]+)$/.exec(url.pathname);
     if (relayMatch) {
       if (!checkRateLimit(request, "relay")) return rateLimited();
       if (request.method !== "POST") return json({ ok: false, error: "method_not_allowed" }, 405, { allow: "POST" });
-      return handleRelay(request, env, decodeAccountId(relayMatch[1]));
+      const relayAccountId = decodeAccountId(relayMatch[1]);
+      if (!relayAccountId) return json({ ok: false, error: "not_found" }, 404);
+      return handleRelay(request, env, relayAccountId);
     }
 
     const queueMatch = /^\/queue\/([^/]+)$/.exec(url.pathname);
@@ -618,6 +614,7 @@ export default {
       }
       const accountId = decodeAccountId(queueMatch[1]);
       if (!accountId) return json({ ok: false, error: "not_found" }, 404);
+      if (!checkRateLimit(request, "queue", Date.now(), accountId)) return rateLimited();
       return handleQueueList(request, env, accountId);
     }
 
@@ -630,6 +627,7 @@ export default {
       }
       const accountId = decodeAccountId(presenceMatch[1]);
       if (!accountId) return json({ ok: false, error: "not_found" }, 404);
+      if (!checkRateLimit(request, "presence", Date.now(), accountId)) return rateLimited();
       return handlePresence(request, env, accountId);
     }
 
@@ -642,6 +640,7 @@ export default {
       }
       const accountId = decodeAccountId(webhookMatch[1]);
       if (!accountId) return json({ ok: false, error: "not_found" }, 404);
+      if (!checkRateLimit(request, "webhook", Date.now(), accountId)) return rateLimited();
       return handleWebhook(request, env, accountId);
     }
 

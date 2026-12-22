@@ -327,7 +327,7 @@ test("v2.9 suggestAccountIdFromUsername normalizes and deduplicates", () => {
   assert.equal(suggestAccountIdFromUsername("!!!", []), "bot");
   assert.match(suggestAccountIdFromUsername("My Bot", []), /^[a-z0-9][a-z0-9_-]{0,23}$/);
   assert.equal(installCommandFor("acct-a", `${PUBLIC_BASE_URL}/`, "qfs_abc"),
-    `bash muse-side/install.sh --account acct-a --queue-secret qfs_abc --worker-url ${PUBLIC_BASE_URL}`);
+    `printf '%s' 'qfs_abc' | bash muse-side/install.sh --account 'acct-a' --queue-secret-stdin --worker-url '${PUBLIC_BASE_URL}'`);
 });
 
 test("v2.9 identify without account_id returns editable suggested id", async () => {
@@ -380,7 +380,7 @@ test("v2.9 create response includes install command and verification mail succes
     assert.equal(response.status, 200, text);
     const data = JSON.parse(text);
     assert.deepEqual(data.verification_mail, { ok: true });
-    assert.match(data.install_command, /^bash muse-side\/install\.sh --account acct-new --queue-secret qfs_[0-9a-f]+ --worker-url https:\/\/tg-wake-v29\.example\.test$/);
+    assert.match(data.install_command, /^printf '%s' 'qfs_[0-9a-f]+' \| bash muse-side\/install\.sh --account 'acct-new' --queue-secret-stdin --worker-url 'https:\/\/tg-wake-v29\.example\.test'$/);
     assert.ok(data.install_command.includes(data.queue_fetch_secret));
     assert.equal(mock.emails.length, 1);
     assert.equal(mock.emails[0].subject, "[验证] muse-tg-wake 账号已创建");
@@ -445,5 +445,5 @@ test("v2.9 admin page exposes defaults/optional labels/copy button without secre
   for (const value of [DEFAULT_KEY, NEW_KEY, "must-not-appear-placeholder-v29"]) {
     assert.equal(html.includes(value), false, `leaked ${value}`);
   }
-  assert.equal(VERSION, "3.8.1");
+  assert.equal(VERSION, "3.9.0");
 });

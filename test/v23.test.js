@@ -224,7 +224,7 @@ test("/wake immediate flush also honors presence skip; /stop flag is acked on sk
   assert.equal(harness.fetchMock.resendCalls.length, 0);
   state = await readState(harness);
   assert.equal(state.stop_seq, 1);
-  assert.equal(state.stop_acked_seq, 1);
+  assert.equal(state.stop_acked_seq, 0);
   assert.equal(state.outbox.length, 0);
 
   const stopList = await queueGet(harness, `/queue/${ACCOUNT_A}`);
@@ -238,13 +238,14 @@ test("/wake immediate flush also honors presence skip; /stop flag is acked on sk
     harness,
     makeMessageUpdate({ update_id: 3052, message_id: 60, text: "after-stop-offline" }),
   );
-  await advance(harness, T0 + 30002 + 9000);
+  await advance(harness, T0 + 30002 + 9000 + 300000);
 
   const emails = deliveredEmails(harness.fetchMock);
-  assert.equal(emails.length, 1);
-  assert.match(emails[0].text, /after-stop-offline/);
-  assert.match(emails[0].text, /STOP_FLAG: false/);
-  assert.doesNotMatch(emails[0].text, /STOP_FLAG: true/);
+  // v3.9: unacked /stop gets 30s fallback mail first; normal batch follows without STOP_FLAG.
+  assert.ok(emails.length >= 2);
+  assert.ok(emails.some((e) => /STOP_FLAG: true/.test(e.text)));
+  const normal = emails.find((e) => /after-stop-offline/.test(e.text));
+  assert.ok(normal); assert.match(normal.text, /STOP_FLAG: false/);
   const thirdList = await queueGet(harness, `/queue/${ACCOUNT_A}`);
   assert.equal(thirdList.body[2].mail_skipped_presence, false);
   assert.equal(thirdList.body[2].email_sent, true);
@@ -461,7 +462,7 @@ test("health stays unchanged in v2.3: no presence fields, version bumped", async
   const body = await response.json();
   assert.equal(response.status, 200);
   assert.equal(body.version, VERSION);
-  assert.equal(body.version, "3.8.1");
+  assert.equal(body.version, "3.9.0");
   assert.deepEqual(Object.keys(body).sort(), [
     "accounts",
     "mode",

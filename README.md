@@ -1,12 +1,12 @@
-# muse-tg-wake（多账号版 v3.8.1）
+# muse-tg-wake（多账号版 v3.9.0）
 
-v3.8.1 加固：未 ack 批次绝不被 200 条硬截断淘汰（优先清理已 ack、超限保留并告警，90 秒兜底邮件不丢）；install.sh 的 ack 仅在 HTTP 200 时推进游标、非 200 保留游标重试，queue-secret 支持 stdin/环境变量/文件读取（参数方式兼容但会提醒暴露风险），hook 占位符改字面量替换（路径含 `|`、`&`、`\` 不损坏脚本）；`/relay` 与 `/reply` 按实际读取字节硬限 16KB，chunked/无 Content-Length 也拦。v3.8 安全/可靠性修复：服务端禁止私聊广播（/reply 私聊只发不广播、/relay 私聊不转发且校验源白名单）、hops 钳制 0–3 防负数绕循环、install.sh 处理成功才 seen/ack 且队列干净才报 presence、未 ack 批次不被 20 批上限淘汰、兜底邮件死信 10 分钟后重试、presence 10 秒节流、管理页 Access iss 必填且强制 https、relay/reply 请求体上限。v3.7：在线跳过邮件的批次 90 秒未 ack 补发唤醒邮件。v3.6：一键回复广播 /reply。v3.5：群广播中继 /relay。v3.4：轮换队列密钥。
+v3.9.0 全面检查第一+第二阶段修复：识别恢复 origin 校验/快照恢复、Secret 回滚 DELETE、install.sh 前置 python3/原子生成/失败 break/curl --config 超时、Access iss https、安装命令 stdin、广播 relay untrusted 身份与 DO 10/min 去重限流、/stop 30s 兜底与死信重放、请求体上限与 queue/presence/ack/webhook 限流、typing 锁外 waitUntil、admin CSRF、webhook secret 校验、@bot_username 校验、external_reply/quote/reply_to 不可信。ACCOUNTS_JSON 每账号可加可选 `bot_username`（不带 @）以校验群命令 @后缀；未配置时带后缀命令入队但不执行。v3.8.1 加固：未 ack 批次绝不被 200 条硬截断淘汰（优先清理已 ack、超限保留并告警，90 秒兜底邮件不丢）；install.sh 的 ack 仅在 HTTP 200 时推进游标、非 200 保留游标重试，queue-secret 支持 stdin/环境变量/文件读取（参数方式兼容但会提醒暴露风险），hook 占位符改字面量替换（路径含 `|`、`&`、`\` 不损坏脚本）；`/relay` 与 `/reply` 按实际读取字节硬限 16KB，chunked/无 Content-Length 也拦。v3.8 安全/可靠性修复：服务端禁止私聊广播（/reply 私聊只发不广播、/relay 私聊不转发且校验源白名单）、hops 钳制 0–3 防负数绕循环、install.sh 处理成功才 seen/ack 且队列干净才报 presence、未 ack 批次不被 20 批上限淘汰、兜底邮件死信 10 分钟后重试、presence 10 秒节流、管理页 Access iss 必填且强制 https、relay/reply 请求体上限。v3.7：在线跳过邮件的批次 90 秒未 ack 补发唤醒邮件。v3.6：一键回复广播 /reply。v3.5：群广播中继 /relay。v3.4：轮换队列密钥。
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/ouya520/muse-tg-wake)
 
 > 按钮已指向公开仓库 `ouya520/muse-tg-wake`；若要部署自己的副本，请先 fork 并把链接**替换**为你自己的**仓库**地址再点击。
 
-> **⚠️ 已有生产 Worker 升级：禁止 `npm run deploy` / 直接 `wrangler deploy`。** `package.json` 的 `npm run deploy` 已故意禁用（运行即报错退出），因为仓库 `wrangler.toml` 是新部署模板（`ACCOUNTS_JSON=[]` 等占位 vars），直接部署会覆盖线上 `ACCOUNTS_JSON`、抹掉已配置账号。正确的安全升级方式：先跑通全部测试（`npm test`），再用保留 bindings 的部署脚本上传新代码——脚本先读取线上 Worker settings 的全部 plain_text vars（含 `ACCOUNTS_JSON`，读不到即中止），以 `keep_bindings: ["secret_text","secret_key"]` 保留全部 Secrets，只替换代码模块；部署后核对 `GET /health` 版本与账号启用数不变。`wrangler deploy` 只适用于全新部署（尚无账号配置时）。限流：v3.8.1 起 Worker 内置轻量限流（每 IP 每分钟：`/admin*` 300、`/identify-webhook/*` 30、`/relay/*` 300、`/reply/*` 300，超限返回 429）；仍建议在 Cloudflare WAF 再配 Rate Limiting 规则做边缘层防护。`/admin` 本身仍须 Access JWT（配了 `CF_ACCESS_TEAM_DOMAIN`/`CF_ACCESS_AUD` 时）或 Admin Secret 鉴权，限流不能替代鉴权；未配 Access 变量时走 Admin Secret 登录页。
+> **⚠️ 已有生产 Worker 升级：禁止 `npm run deploy` / 直接 `wrangler deploy`。** `package.json` 的 `npm run deploy` 已故意禁用（运行即报错退出），因为仓库 `wrangler.toml` 是新部署模板（`ACCOUNTS_JSON=[]` 等占位 vars），直接部署会覆盖线上 `ACCOUNTS_JSON`、抹掉已配置账号。正确的安全升级方式：先跑通全部测试（`npm test`），再用保留 bindings 的部署脚本上传新代码——脚本先读取线上 Worker settings 的全部 plain_text vars（含 `ACCOUNTS_JSON`，读不到即中止），以 `keep_bindings: ["secret_text","secret_key"]` 保留全部 Secrets，只替换代码模块；部署后核对 `GET /health` 版本与账号启用数不变。`wrangler deploy` 只适用于全新部署（尚无账号配置时）。限流：v3.9.0 Worker 内置轻量限流（只认 cf-connecting-ip，每分钟：`/admin*` 300、`/identify-webhook/*` 30、`/relay/*` 300、`/reply/*` 300、`/queue/*`/`/presence/*`/ack 120（account+IP）、`/webhook/*` 600，超限返回 429；请求体上限 webhook 512KB、ack 16KB、admin/identify 64KB、presence 1KB）；仍建议在 Cloudflare WAF 再配 Rate Limiting 规则做边缘层防护。`/admin` 本身仍须 Access JWT（配了 `CF_ACCESS_TEAM_DOMAIN`/`CF_ACCESS_AUD` 时）或 Admin Secret 鉴权，限流不能替代鉴权；未配 Access 变量时走 Admin Secret 登录页。
 
 Telegram Webhook → 每账号独立 Durable Object 聚合/去重/冷却/重试 → 域名邮箱唤醒中继，供 Muse 账号被唤醒后通过 Bot API 回复。
 
@@ -561,8 +561,8 @@ npm test
 实际运行结果（Node.js v22.22.3）：
 
 ```text
-# tests 153
-# pass 153
+# tests 180
+# pass 180
 # fail 0
 # cancelled 0
 # skipped 0

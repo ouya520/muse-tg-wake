@@ -191,7 +191,7 @@ test("/setup renders per-account traffic lights from DO status without leaking a
   const page = await response.text();
   // 结构与红绿灯字段。
   assert.match(page, /muse-tg-wake 自检/);
-  assert.match(page, /v3\.8\.1/);
+  assert.match(page, /v3\.9\.0/);
   assert.match(page, /管理鉴权自检/);
   assert.match(page, /CF_ACCESS_TEAM_DOMAIN/);
   assert.match(page, /CF_ACCESS_AUD/);
@@ -336,7 +336,7 @@ test("muse-side/install.sh has voice flags and the send_voice handling procedure
 
 test("v2.5 README documents /setup, Access self-hosted app steps and the public deploy URL", () => {
   const readme = fs.readFileSync(path.join(projectDir, "README.md"), "utf8");
-  assert.equal(VERSION, "3.8.1");
+  assert.equal(VERSION, "3.9.0");
   assert.match(
     readme,
     /https:\/\/deploy\.workers\.cloudflare\.com\/\?url=https:\/\/github\.com\/ouya520\/muse-tg-wake/,

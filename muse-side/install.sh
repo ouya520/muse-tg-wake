@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# muse-tg-wake v3.8.1 Muse 侧一键安装脚本。
+# muse-tg-wake v3.9.0 Muse 侧一键安装脚本。
 # 全仓库仅含占位符；真实 Secret 优先经 stdin/环境变量/文件传入（避免出现在 ps 与 shell 历史），
 # 写入权限 600 的本地文件。--queue-secret 参数仅为兼容保留，会打印弃用提醒。
 set -euo pipefail
@@ -97,6 +97,7 @@ WORKER_URL="${WORKER_URL%/}"
 
 command -v jq >/dev/null 2>&1 || { printf 'jq is required\n' >&2; exit 2; }
 command -v curl >/dev/null 2>&1 || { printf 'curl is required\n' >&2; exit 2; }
+command -v python3 >/dev/null 2>&1 || { printf 'python3 is required\n' >&2; exit 2; }
 
 if [ -z "$CHAT_DIR" ]; then
   CHAT_DIR="$(pwd)"
@@ -144,7 +145,9 @@ fi
 chmod 600 "$SECRET_FILE"
 
 if [ ! -e "$HOOK" ]; then
-  cat > "$HOOK" <<'HOOK_EOF'
+  HOOK_TMP="$(mktemp "$BASE_DIR/.muse-tg-wake-hook.XXXXXX")"
+  trap 'rm -f "$HOOK_TMP"' EXIT
+  cat > "$HOOK_TMP" <<'HOOK_EOF'
 #!/usr/bin/env bash
 # 由 muse-side/install.sh 生成；每 5 秒上报在线并拉取批次。
 set -euo pipefail
@@ -173,8 +176,12 @@ log() {
   printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG_FILE"
 }
 
-auth_header() {
-  printf 'Authorization: Bearer %s' "$(tr -d '\r\n' < "$SECRET_FILE")"
+curl_auth() {
+  local secret escaped
+  secret="$(tr -d '\r\n' < "$SECRET_FILE")"
+  escaped="${secret//\\/\\\\}"
+  escaped="${escaped//\"/\\\"}"
+  printf 'header = "Authorization: Bearer %s"\n' "$escaped" | curl --config - --connect-timeout 5 --max-time 15 "$@"
 }
 
 normalize_queue() {
@@ -229,9 +236,9 @@ trigger_wake() {
 
 post_presence() {
   local code
-  code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+  code="$(curl_auth -sS -o /dev/null -w '%{http_code}' -X POST \
     "$WORKER_URL/presence/$ACCOUNT" \
-    -H "$(auth_header)" -H 'content-type: application/json' -d '{}' 2>/dev/null || printf '000')"
+    -H 'content-type: application/json' -d '{}' 2>/dev/null || printf '000')"
   [ "$code" = "200" ] || log "presence failed status=$code"
 }
 
@@ -241,15 +248,15 @@ fetch_queue() {
   if [ -n "$since" ]; then
     url="$url?since=$(printf '%s' "$since" | jq -sRr @uri)"
   fi
-  curl -sS "$url" -H "$(auth_header)" 2>/dev/null | normalize_queue
+  curl_auth -sS "$url" 2>/dev/null | normalize_queue
 }
 
 ack_batch() {
   local id="$1"
   local payload code
   payload="$(jq -nc --arg id "$id" '{batch_id: $id}')"
-  code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$WORKER_URL/queue/$ACCOUNT/ack" \
-    -H "$(auth_header)" -H 'content-type: application/json' -d "$payload" 2>/dev/null || printf '000')"
+  code="$(curl_auth -sS -o /dev/null -w '%{http_code}' -X POST "$WORKER_URL/queue/$ACCOUNT/ack" \
+    -H 'content-type: application/json' -d "$payload" 2>/dev/null || printf '000')"
   # v3.8.1: only HTTP 200 advances the cursor; non-200 keeps it for retry.
   if [ "$code" = "200" ]; then
     printf '%s' "$id" > "$CURSOR_FILE"
@@ -299,7 +306,7 @@ main() {
     queue_json="$(fetch_queue "$since")"
     while IFS= read -r item; do
       [ -n "$item" ] || continue
-      if ! process_item "$item"; then pending=1; fi
+      if ! process_item "$item"; then pending=1; break; fi
     done < <(printf '%s' "$queue_json" | jq -c '.[] | select(.acked != true)' 2>/dev/null || true)
     # v3.8: only report presence when queue is clean, so stuck batches trigger mail.
     if [ "$pending" = "0" ]; then post_presence || true; fi
@@ -309,9 +316,8 @@ main() {
 
 main "$@"
 HOOK_EOF
-  # v3.8.1: literal placeholder replacement (paths may contain |, & or \).
-  command -v python3 >/dev/null 2>&1 || { printf 'python3 is required for safe hook generation\n' >&2; exit 2; }
-  HOOK_PATH="$HOOK" ACCOUNT_VALUE="$ACCOUNT" WORKER_URL_VALUE="$WORKER_URL" BASE_DIR_VALUE="$BASE_DIR" python3 - <<'PYEOF'
+  # v3.9: literal placeholder replacement in temp file, then atomic mv.
+  HOOK_PATH="$HOOK_TMP" ACCOUNT_VALUE="$ACCOUNT" WORKER_URL_VALUE="$WORKER_URL" BASE_DIR_VALUE="$BASE_DIR" python3 - <<'PYEOF'
 import os, pathlib
 path = pathlib.Path(os.environ["HOOK_PATH"])
 text = path.read_text()
@@ -320,7 +326,9 @@ text = text.replace("__WORKER_URL__", os.environ["WORKER_URL_VALUE"])
 text = text.replace("__BASE_DIR__", os.environ["BASE_DIR_VALUE"])
 path.write_text(text)
 PYEOF
-  chmod 700 "$HOOK"
+  chmod 700 "$HOOK_TMP"
+  mv "$HOOK_TMP" "$HOOK"
+  trap - EXIT
   printf 'created %s\n' "$HOOK"
 else
   printf 'kept   %s\n' "$HOOK"

@@ -18,6 +18,7 @@ import {
   setTelegramWebhook,
 } from "./telegram.js";
 import { sanitizeMailError, sendWakeMail } from "./mail.js";
+import { readJsonLimited } from "./body.js";
 import { constantTimeEqual, randomToken } from "./secure.js";
 import {
   ADMIN_SECRET_SESSION_KEY,
@@ -66,6 +67,27 @@ function html(body, status = 200) {
 
 function nonEmptyString(value) {
   return typeof value === "string" && value.trim().length > 0;
+}
+
+/** v3.9: PUBLIC_BASE_URL must be https origin; invalid falls back to default. */
+export function publicBaseUrl(env) {
+  const raw = nonEmptyString(env?.PUBLIC_BASE_URL) ? env.PUBLIC_BASE_URL.trim() : DEFAULT_PUBLIC_BASE_URL;
+  try {
+    const u = new URL(raw);
+    if (u.protocol === "https:") return u.origin;
+  } catch {}
+  return DEFAULT_PUBLIC_BASE_URL;
+}
+export function isValidWebhookSecret(value) {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{16,512}$/.test(value.trim());
+}
+async function readAdminJson(request) {
+  const parsed = await readJsonLimited(request, 64 * 1024);
+  if (!parsed.ok) return { ok: false, status: parsed.status, error: parsed.status === 413 ? "payload_too_large" : "bad_json" };
+  return { ok: true, body: parsed.body };
+}
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
 
 function normalizeTeamDomain(raw) {
@@ -204,15 +226,15 @@ export async function verifyAccessJwt(
     }
 
     if (true) { // v3.8: iss is required
-      let issuerHost = null;
+      let issuerUrl = null;
       let teamHost = null;
       try {
-        issuerHost = new URL(payload.iss).host;
+        issuerUrl = new URL(payload.iss);
         teamHost = new URL(teamDomain).host;
       } catch {
-        issuerHost = null;
+        issuerUrl = null;
       }
-      if (!issuerHost || !teamHost || issuerHost !== teamHost) {
+      if (!issuerUrl || issuerUrl.protocol !== "https:" || !teamHost || issuerUrl.host !== teamHost || !["", "/"].includes(issuerUrl.pathname)) {
         return { ok: false, error: "issuer_mismatch" };
       }
     }
@@ -1330,7 +1352,7 @@ async function patchAccountsConfig(fetchImpl, env, previousBindings, accountsTex
   const form = new FormData();
   form.append(
     "settings",
-    JSON.stringify({ bindings, keep_bindings: ["secret_text"] }),
+    JSON.stringify({ bindings, keep_bindings: ["secret_text", "secret_key"] }),
   );
   await cfRequest(fetchImpl, env, "PATCH", "/settings", { formBody: form });
 }
@@ -1384,7 +1406,7 @@ function backendMissing(env) {
  * 开通账号主流程（顺序固定）：
  *   0. 读取现有 Worker settings（保留既有 vars / bindings 与其他账号）
  *   1. 写入该账号后缀 Secrets（含自动生成的 Webhook / Queue Secret）
- *   2. 更新 ACCOUNTS_JSON 变量（keep_bindings: ["secret_text"]）
+ *   2. 更新 ACCOUNTS_JSON 变量（keep_bindings: ["secret_text", "secret_key"]）
  *   3. 用 bot_token 调 Telegram setWebhook
  * 任一步失败立即停止并回滚已完成的步骤，响应只报告失败步骤与安全错误码。
  */
@@ -1552,11 +1574,7 @@ export async function provisionAccount(
   }
 
   // 3. 调用 Telegram setWebhook。
-  const baseUrl = (
-    nonEmptyString(env?.PUBLIC_BASE_URL)
-      ? env.PUBLIC_BASE_URL.trim()
-      : DEFAULT_PUBLIC_BASE_URL
-  ).replace(/\/+$/g, "");
+  const baseUrl = publicBaseUrl(env);
   const webhookUrl = `${baseUrl}/webhook/${input.account_id}`;
   let telegramResponse = null;
   let telegramData = null;
@@ -1673,12 +1691,9 @@ export async function handleAdminCreateAccount(
     return json({ ok: false, error: auth.error }, auth.status);
   }
 
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return json({ ok: false, error: "bad_json" }, 400);
-  }
+  const parsedBody = await readAdminJson(request);
+  if (!parsedBody.ok) return json({ ok: false, error: parsedBody.error }, parsedBody.status);
+  const body = parsedBody.body;
 
   const validation = validateAccountPayload(body, loadGlobalDefaults(env));
   if (!validation.ok) {
@@ -1778,12 +1793,9 @@ export async function handleAdminIdentify(
   const auth = await authorizeAdmin(request, env, { fetchImpl, now });
   if (!auth.ok) return json({ ok: false, error: auth.error }, auth.status);
 
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return json({ ok: false, error: "bad_json" }, 400);
-  }
+  const parsedBody = await readAdminJson(request);
+  if (!parsedBody.ok) return json({ ok: false, error: parsedBody.error }, parsedBody.status);
+  const body = parsedBody.body;
   const providedId =
     typeof body?.account_id === "string" ? body.account_id.trim() : "";
   const botToken =
@@ -1810,6 +1822,9 @@ export async function handleAdminIdentify(
   // v3.1：code = <account_id>-id_<36 位不可预测十六进制>。
   // 只用 [A-Za-z0-9_-]，避免点号被 Telegram /start 深链参数丢弃；随机段仍不可猜测。
   const code = makeIdentifyCode(accountId, randomToken("id_", 18));
+  if (!env?.WAKE_DO || typeof env.WAKE_DO.idFromName !== "function" || typeof env.WAKE_DO.get !== "function") {
+    return json({ ok: false, error: "server_misconfigured" }, 500);
+  }
 
   // v3.0：临时接管该 Bot 的 Webhook，让 /start 能到达 Worker。
   // 先保存原 Webhook，识别完成或过期后由 Worker 恢复，避免破坏已有账号。
@@ -1827,11 +1842,7 @@ export async function handleAdminIdentify(
     );
   }
   const webhookSecret = randomToken("idw_", 18);
-  const workerBaseUrl = (
-    nonEmptyString(env?.PUBLIC_BASE_URL)
-      ? env.PUBLIC_BASE_URL.trim()
-      : DEFAULT_PUBLIC_BASE_URL
-  ).replace(/\/+$/g, "");
+  const workerBaseUrl = publicBaseUrl(env);
   const identifyWebhookUrl = `${workerBaseUrl}/identify-webhook/${encodeURIComponent(code)}`;
   const setResult = await setTelegramWebhook(botToken, {
     url: identifyWebhookUrl,
@@ -1860,9 +1871,19 @@ export async function handleAdminIdentify(
     original_webhook: { url: info.url, allowed_updates: info.allowed_updates },
   });
   if (!response || !response.ok) {
-    // 记录失败：尽力删除临时 Webhook，避免留下无人处理的回调地址。
-    await deleteTelegramWebhook(botToken, { fetchImpl });
-    return json({ ok: false, error: "identify_store_failed" }, 502);
+    // H2: restore snapshot; never blindly delete a pre-existing production webhook.
+    let restored = false;
+    if (nonEmptyString(info.url)) {
+      const { own, secretToken } = originalWebhookSecret(env, info.url);
+      if (!own || secretToken) {
+        const r = await setTelegramWebhook(botToken, { url: info.url, secretToken, allowedUpdates: Array.isArray(info.allowed_updates) ? info.allowed_updates : undefined, fetchImpl });
+        restored = r.ok;
+      }
+    } else {
+      const r = await deleteTelegramWebhook(botToken, { fetchImpl });
+      restored = r.ok;
+    }
+    return json({ ok: false, error: "identify_store_failed", webhook_restored: restored, hint: restored ? undefined : "原 Webhook 恢复失败，请人工检查 getWebhookInfo 并恢复。" }, 502);
   }
   const stored = await response.json().catch(() => ({}));
 
@@ -2029,11 +2050,7 @@ function stringField(body, key) {
 }
 
 function webhookUrlFor(env, accountId) {
-  const baseUrl = (
-    nonEmptyString(env?.PUBLIC_BASE_URL)
-      ? env.PUBLIC_BASE_URL.trim()
-      : DEFAULT_PUBLIC_BASE_URL
-  ).replace(/\/+$/g, "");
+  const baseUrl = publicBaseUrl(env);
   return `${baseUrl}/webhook/${accountId}`;
 }
 
@@ -2087,14 +2104,18 @@ async function readAccountsSettings(env, fetchImpl) {
 async function restoreSecrets(fetchImpl, env, restores) {
   const restored = [];
   for (const item of restores) {
-    if (!item.value) continue;
     try {
-      await cfRequest(fetchImpl, env, "PUT", "/secrets", {
-        jsonBody: { name: item.name, text: item.oldValue, type: "secret_text" },
-      });
+      if (!item.oldValue) {
+        await cfRequest(fetchImpl, env, "DELETE", `/secrets/${encodeURIComponent(item.name)}`);
+      } else {
+        await cfRequest(fetchImpl, env, "PUT", "/secrets", {
+          jsonBody: { name: item.name, text: item.oldValue, type: "secret_text" },
+        });
+      }
       restored.push(item.name);
     } catch {
-      // best-effort
+      // best-effort; DELETE of a missing secret is idempotent for rollback purposes
+      if (!item.oldValue) restored.push(item.name);
     }
   }
   return restored;
@@ -2131,12 +2152,9 @@ export async function handleAdminAccountPatch(
   const accountId = decodePathSegment(rawAccountId);
   if (!accountId || !ACCOUNT_ID_RE.test(accountId)) return accountNotFound();
 
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return json({ ok: false, error: "bad_json" }, 400);
-  }
+  const parsedBody = await readAdminJson(request);
+  if (!parsedBody.ok) return json({ ok: false, error: parsedBody.error }, parsedBody.status);
+  const body = parsedBody.body;
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return json({ ok: false, error: "bad_json" }, 400);
   }
@@ -2235,6 +2253,10 @@ export async function handleAdminAccountPatch(
     if (!hasKey) fields.resend_api_key = "required";
   }
 
+  if (botToken && !fields.TG_BOT_TOKEN) {
+    const ws = readAccountSecret(env, { secret_suffix: suffix }, "TG_WEBHOOK_SECRET");
+    if (!isValidWebhookSecret(ws)) fields.webhook_secret = "webhook_secret_missing_or_invalid";
+  }
   if (Object.keys(fields).length > 0) {
     return json({ ok: false, error: "validation_failed", fields }, 400);
   }
@@ -2302,7 +2324,7 @@ export async function handleAdminAccountPatch(
     );
     const result = await setTelegramWebhook(newToken, {
       url: webhookUrlFor(env, accountId),
-      secretToken: webhookSecret || undefined,
+      secretToken: webhookSecret.trim(),
       fetchImpl,
     });
     if (!result.ok) {
@@ -2394,6 +2416,10 @@ export async function handleAdminAccountToggle(
   if (index < 0) return accountNotFound();
 
   const nextEnabled = normalizeEnabled(settings.list[index].enabled) !== true;
+  if (nextEnabled) {
+    const ws = readAccountSecret(env, { secret_suffix: secretSuffixFor(accountId) }, "TG_WEBHOOK_SECRET");
+    if (!isValidWebhookSecret(ws)) return json({ ok: false, error: "webhook_secret_missing_or_invalid", hint: "启用前须先配置有效的 TG_WEBHOOK_SECRET。" }, 409);
+  }
   const nextList = [...settings.list];
   nextList[index] = { ...settings.list[index], enabled: nextEnabled };
   try {
@@ -2432,8 +2458,8 @@ export async function handleAdminRotateQueueSecret(request, env, rawAccountId, {
   if (!settings.list.some((e) => e && e.account_id === accountId)) return accountNotFound();
   const queueFetchSecret = randomToken("qfs_", 24);
   const outcome = await writeSecretWithRetry(fetchImpl, env, { name: `QUEUE_FETCH_SECRET__${secretSuffixFor(accountId)}`, value: queueFetchSecret });
-  if (!outcome.ok) return json({ ok: false, error: "rotate_failed", failed_step: "secrets", detail: outcome.detail || null, hint: "轮换失败：旧队列密钥保持不变。" }, 502);
-  const baseUrl = new URL(request.url).origin;
+  if (!outcome.ok) return json({ ok: false, error: "rotate_failed", failed_step: "secrets", detail: describeError(outcome.error), hint: "轮换失败：旧队列密钥保持不变。" }, 502);
+  const baseUrl = publicBaseUrl(env);
   return json({ ok: true, account_id: accountId, queue_fetch_secret: queueFetchSecret, install_command: installCommandFor(accountId, baseUrl, queueFetchSecret), queue_fetch_secret_notice: "QUEUE_FETCH_SECRET 仅本次响应显示一次，请立即保存；旧值已失效。" }, 200);
 }
 
@@ -2454,12 +2480,9 @@ export async function handleAdminAccountDelete(
   const accountId = decodePathSegment(rawAccountId);
   if (!accountId || !ACCOUNT_ID_RE.test(accountId)) return accountNotFound();
 
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return json({ ok: false, error: "confirmation_required" }, 400);
-  }
+  const parsedBody = await readAdminJson(request);
+  if (!parsedBody.ok) return json({ ok: false, error: parsedBody.status === 413 ? "payload_too_large" : "confirmation_required" }, parsedBody.status);
+  const body = parsedBody.body;
   if (
     !body ||
     typeof body !== "object" ||
@@ -2637,7 +2660,7 @@ export function suggestAccountIdFromUsername(username, existingIds = []) {
 
 /** 创建成功页的一行安装命令；queue_secret 仅本次响应出现。 */
 export function installCommandFor(accountId, baseUrl, queueSecret) {
-  return `bash muse-side/install.sh --account ${accountId} --queue-secret ${queueSecret} --worker-url ${String(baseUrl).replace(/\/+$/g, "")}`;
+  return `printf '%s' ${shellQuote(queueSecret)} | bash muse-side/install.sh --account ${shellQuote(accountId)} --queue-secret-stdin --worker-url ${shellQuote(String(baseUrl).replace(/\/+$/g, ""))}`;
 }
 
 /**
@@ -2653,12 +2676,9 @@ export async function handleAdminSaveDefaults(
   const auth = await authorizeAdmin(request, env, { fetchImpl, now });
   if (!auth.ok) return json({ ok: false, error: auth.error }, auth.status);
 
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return json({ ok: false, error: "bad_json" }, 400);
-  }
+  const parsedBody = await readAdminJson(request);
+  if (!parsedBody.ok) return json({ ok: false, error: parsedBody.error }, parsedBody.status);
+  const body = parsedBody.body;
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return json({ ok: false, error: "bad_json" }, 400);
   }
@@ -2727,7 +2747,7 @@ export async function handleAdminSaveDefaults(
     const form = new FormData();
     form.append(
       "settings",
-      JSON.stringify({ bindings: preserved, keep_bindings: ["secret_text"] }),
+      JSON.stringify({ bindings: preserved, keep_bindings: ["secret_text", "secret_key"] }),
     );
     try {
       await cfRequest(fetchImpl, env, "PATCH", "/settings", { formBody: form });
@@ -2800,6 +2820,19 @@ async function postIdentifyDo(env, code, path, payload) {
  * 无原 url：deleteWebhook。成功后标记 DO 已恢复，避免重复调用 Telegram。
  * bot_token 只在 Worker↔DO 内部流转，绝不进入响应、页面或日志。
  */
+/** Secret only for this Worker's own /webhook/<account_id> origin+path; external URLs get none. */
+export function originalWebhookSecret(env, originalUrl) {
+  try {
+    const u = new URL(originalUrl);
+    if (u.origin !== new URL(publicBaseUrl(env)).origin) return { own: false, secretToken: undefined };
+    const match = /^\/webhook\/([A-Za-z0-9_-]+)$/.exec(u.pathname);
+    if (!match || !ACCOUNT_ID_RE.test(match[1])) return { own: false, secretToken: undefined };
+    const existing = resolveAccount(env, match[1]);
+    const secret = existing?.webhook_secret?.trim();
+    return { own: true, accountId: match[1], secretToken: isValidWebhookSecret(secret) ? secret : null };
+  } catch { return { own: false, secretToken: undefined }; }
+}
+
 export async function restoreIdentifyWebhook(
   env,
   code,
@@ -2820,12 +2853,8 @@ export async function restoreIdentifyWebhook(
   const original = info.original_webhook || {};
   let result;
   if (nonEmptyString(original.url)) {
-    let secretToken;
-    const match = /\/webhook\/([A-Za-z0-9_-]+)$/.exec(original.url);
-    if (match && ACCOUNT_ID_RE.test(match[1])) {
-      const existing = resolveAccount(env, match[1]);
-      if (existing && existing.webhook_secret) secretToken = existing.webhook_secret;
-    }
+    const { own, secretToken } = originalWebhookSecret(env, original.url);
+    if (own && !secretToken) return { ok: false, error: "webhook_secret_missing" };
     result = await setTelegramWebhook(info.bot_token, {
       url: original.url,
       secretToken,

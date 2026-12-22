@@ -1,5 +1,5 @@
 export const SERVICE_NAME = "muse-tg-wake";
-export const VERSION = "3.8.1";
+export const VERSION = "3.9.0";
 
 /** 每个账号一个独立 DO 实例；DO 名称由 account_id 派生，保证队列/去重/冷却/重试按账号隔离。 */
 export const DO_NAME_PREFIX = "muse-tg-wake:account:";
@@ -253,6 +253,7 @@ export function loadAccounts(env = {}) {
       wake_to: entry.wake_to.trim(),
       mail_channel: mailChannel,
       enabled: normalizeEnabled(entry.enabled),
+      bot_username: typeof entry.bot_username === "string" && /^[A-Za-z0-9_]{3,32}$/.test(entry.bot_username.trim().replace(/^@/, "")) ? entry.bot_username.trim().replace(/^@/, "") : "",
     };
     seenIds.add(accountId);
     seenSuffixes.add(suffix);

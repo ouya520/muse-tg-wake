@@ -654,7 +654,7 @@ test("admin POST success writes secrets, updates ACCOUNTS_JSON preserving others
     }
 
     const patchCall = mock.calls.find((call) => call.kind === "settings_patch");
-    assert.deepEqual(patchCall.settings.keep_bindings, ["secret_text"]);
+    assert.deepEqual(patchCall.settings.keep_bindings, ["secret_text", "secret_key"]);
     assert.equal(
       patchCall.settings.bindings.some((b) => b.type === "secret_text"),
       false,

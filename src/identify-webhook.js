@@ -11,6 +11,7 @@ import {
 import { restoreIdentifyWebhook } from "./admin.js";
 import { constantTimeEqual } from "./secure.js";
 import { startIdentityFromUpdate } from "./telegram.js";
+import { readJsonLimited } from "./body.js";
 
 const SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token";
 
@@ -95,12 +96,9 @@ export async function handleIdentifyWebhook(
     return json({ ok: false, error: "already_claimed" }, 409);
   }
 
-  let update;
-  try {
-    update = await request.json();
-  } catch {
-    return json({ ok: false, error: "bad_request" }, 400);
-  }
+  const parsed = await readJsonLimited(request, 64 * 1024);
+  if (!parsed.ok) return json({ ok: false, error: parsed.status === 413 ? "payload_too_large" : "bad_request" }, parsed.status);
+  const update = parsed.body;
   const identity = startIdentityFromUpdate(update);
   if (!identity || identity.code !== code) {
     return json({ ok: true, ignored: true, reason: "not_start_with_code" }, 200);

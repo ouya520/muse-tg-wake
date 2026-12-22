@@ -21,7 +21,7 @@ test("v3.7 ack before fallback deadline cancels fallback mail", async () => {
   const batchId = state.recent_batches[0].batch_id;
   const ack = await post(harness, `/queue/${ACCOUNT_A}/ack`, { batch_id: batchId });
   assert.equal(ack.body.acked, true);
-  assert.equal(await harness.storage.getAlarm(), null);
+  assert.ok((await harness.storage.getAlarm()) > T0, "v3.10 retention alarm scheduled");
   await advance(harness, T0 + 30 * 60 * 1000);
   assert.equal(harness.fetchMock.resendCalls.length, 0);
 });

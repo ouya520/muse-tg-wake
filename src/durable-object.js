@@ -9,6 +9,7 @@ import {
   resolveAccount,
 } from "./config.js";
 import { buildBatches, sanitizeMailError, sendWakeMail } from "./mail.js";
+import { nextRetentionAlarmAt, retentionStats, sweepRetention } from "./retention.js";
 import {
   answerCallbackQuery,
   parseUpdate,
@@ -81,6 +82,7 @@ function toQueueItem(batch) {
     total: batch.total ?? 1,
     stop: Boolean(batch.stop),
     message_ids: batch.message_ids ?? [],
+    thread_ids: batch.thread_ids ?? [],
   };
 }
 
@@ -133,6 +135,12 @@ export function computeNextAlarm(state, now, fallbackMailMs = 90000) {
   for (const dead of state.dead_letters || []) {
     if (dead.stop && dead.text && typeof dead.next_replay_at === "number") candidates.push(Math.max(dead.next_replay_at, now));
   }
+  // v3.10 retention: hourly/expiry cleanup alarm merged with work alarm.
+  const retentionNext = nextRetentionAlarmAt(
+    { pending: state.pending || [], outbox: state.outbox || [], recent_batches: state.recent_batches || [], dead_letters: state.dead_letters || [] },
+    now,
+  );
+  if (typeof retentionNext === "number") candidates.push(Math.max(retentionNext, now));
   return candidates.length ? Math.min(...candidates) : null;
 }
 
@@ -286,6 +294,7 @@ export class WakeCoordinator {
         stop: Boolean(batch.stop),
         stop_seq: batch.stop_seq ?? 0,
         message_ids: batch.message_ids ?? [],
+        thread_ids: batch.thread_ids ?? [],
         email_sent: false,
         email_sent_at: null,
         mail_skipped_presence: skipMail,
@@ -405,6 +414,8 @@ export class WakeCoordinator {
         return;
       }
 
+      // v3.10 retention sweep (7d queue / 30d dead-letter metadata cap).
+      sweepRetention(state, now, { maxAttempts: this.config.maxSendAttempts });
       if (
         state.pending.length > 0 &&
         this._canFlushPending(state, now)
@@ -419,7 +430,7 @@ export class WakeCoordinator {
         if (dead.stop && dead.text && typeof dead.next_replay_at === "number" && now >= dead.next_replay_at && !state.outbox.some((i) => i.batch_id === dead.batch_id)) {
           const recent = state.recent_batches.find((b) => b.batch_id === dead.batch_id);
           if (recent?.acked) { state.stop_acked_seq = Math.max(state.stop_acked_seq, dead.stop_seq ?? 0); return false; }
-          state.outbox.unshift({ batch_id: dead.batch_id, account_id: dead.account_id, subject: dead.subject, text: dead.text, created_at: dead.created_at, created_ts: dead.created_ts, part: dead.part ?? 1, total: dead.total ?? 1, stop: true, stop_seq: dead.stop_seq ?? 0, message_ids: dead.message_ids ?? [], attempts: 0, next_attempt_at: now, fallback: true });
+          state.outbox.unshift({ batch_id: dead.batch_id, account_id: dead.account_id, subject: dead.subject, text: dead.text, created_at: dead.created_at, created_ts: dead.created_ts, part: dead.part ?? 1, total: dead.total ?? 1, stop: true, stop_seq: dead.stop_seq ?? 0, message_ids: dead.message_ids ?? [], thread_ids: dead.thread_ids ?? [], attempts: 0, next_attempt_at: now, fallback: true });
           deadReplayed = true;
           return false;
         }
@@ -453,6 +464,7 @@ export class WakeCoordinator {
             stop: Boolean(batch.stop),
             stop_seq: batch.stop_seq ?? 0,
             message_ids: batch.message_ids ?? [],
+            thread_ids: batch.thread_ids ?? [],
             attempts: 0,
             next_attempt_at: now,
             fallback: true,
@@ -512,6 +524,7 @@ export class WakeCoordinator {
           batch_id: toSend.batch_id,
           at: finishedAt,
           message_ids: toSend.message_ids ?? [],
+          thread_ids: toSend.thread_ids ?? [],
         });
         if (state.sent_batches.length > 300) {
           state.sent_batches = state.sent_batches.slice(-300);
@@ -559,6 +572,7 @@ export class WakeCoordinator {
             error: head.last_error,
             failed_at: finishedAt,
             message_ids: head.message_ids ?? [],
+            thread_ids: head.thread_ids ?? [],
           });
           if (state.dead_letters.length > 20) {
             state.dead_letters = state.dead_letters.slice(-20);
@@ -719,6 +733,7 @@ export class WakeCoordinator {
               acked_at: last.acked_at ?? null,
             }
           : null,
+        retention: retentionStats(state, this.deps.now(), { maxAttempts: this.config.maxSendAttempts }),
       },
       { status: 200 },
     );

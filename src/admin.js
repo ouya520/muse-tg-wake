@@ -18,6 +18,7 @@ import {
   setTelegramWebhook,
 } from "./telegram.js";
 import { sanitizeMailError, sendWakeMail } from "./mail.js";
+import { runGroupPermissionChecks } from "./group-permission-check.js";
 import { readJsonLimited } from "./body.js";
 import { constantTimeEqual, randomToken } from "./secure.js";
 import {
@@ -713,7 +714,7 @@ ${renderAccountRows(accounts)}
         var parsed = await readJson(resp);
         var data = parsed.data;
         testResult.replaceChildren();
-        if (!resp.ok || !data.ok) {
+        if (!resp.ok) {
           showFailure(testResult, resp, parsed, "测试请求失败");
           return;
         }
@@ -721,6 +722,7 @@ ${renderAccountRows(accounts)}
         var steps = data.steps || {};
         addLine(testResult, "pre", "mail: " + (steps.mail ? (steps.mail.ok ? "ok" : "failed: " + (steps.mail.error || "unknown")) : "n/a"));
         addLine(testResult, "pre", "telegram: " + (steps.telegram ? (steps.telegram.ok ? "ok" : "failed: " + (steps.telegram.error || "unknown")) : "n/a"));
+        if (steps.diagnostics) addLine(testResult, "pre", "群权限自检: " + JSON.stringify(steps.diagnostics, null, 2));
       } catch (e) {
         testResult.replaceChildren();
         addLine(testResult, "p", "网络错误，请重试。", "warn");
@@ -2013,11 +2015,23 @@ export async function handleAdminAccountTest(
     telegram.message_id = sent.message_id ?? null;
   }
 
+  // v3.10 group permission self-check (read-only getMe/getWebhookInfo/getChatMember).
+  // Top-level ok semantics unchanged: diagnostics reported separately.
+  const groupChatId = chatIds.map(Number).find((id) => Number.isFinite(id) && id < 0) ?? null;
+  const diagnostics = await runGroupPermissionChecks({
+    botToken: account.bot_token || null,
+    expectedUsername: account.bot_username || null,
+    expectedWebhookUrl: webhookUrlFor(env, accountId),
+    groupChatId,
+    fetchImpl,
+    now: typeof now === "function" ? now() : now,
+  }).catch(() => ({ overall: "fail", checked_at: null, checks: [] }));
+
   return json(
     {
       ok: mail.ok && telegram.ok,
       account_id: accountId,
-      steps: { mail, telegram },
+      steps: { mail, telegram, diagnostics },
     },
     200,
   );

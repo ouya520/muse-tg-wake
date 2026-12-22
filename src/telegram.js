@@ -15,6 +15,11 @@ export const CALLBACK_ALLOWED_COMMANDS = Object.freeze([
 export const SETTINGS_COMMANDS = Object.freeze(["lock", "mode", "unlock"]);
 const SETTINGS_SET = new Set(SETTINGS_COMMANDS);
 
+/** Telegram 话题 thread id：仅接受正安全整数，其余一律 null（旧行为兼容）。 */
+export function normalizeThreadId(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
 const SUPPORTED_MEDIA_FIELDS = Object.freeze([
   "photo",
   "document",
@@ -336,6 +341,8 @@ export function normalizeMessage(msg, update, { receivedAt = Date.now(), relaySo
     chat_type: chatType,
     chat_type_label: chatTypeLabel(chatType),
     message_id: msg.message_id ?? null,
+    thread_id: normalizeThreadId(msg.message_thread_id),
+    is_topic_message: msg.is_topic_message === true,
     from_id: fromId,
     received_at: receivedAt,
     sent_at: sentAt,
@@ -354,9 +361,11 @@ export function normalizeMessage(msg, update, { receivedAt = Date.now(), relaySo
     command_target_bot: commandTargetBot,
     command_for_other_bot: commandForOtherBot,
     relay_source: relaySource || null,
-    external_reply: hasExternalReply ? { type: msg.external_reply.type ?? null, chat_id: msg.external_reply.chat?.id ?? null, message_id: msg.external_reply.message_id ?? null } : null,
+    external_reply: hasExternalReply ? { type: msg.external_reply.type ?? msg.external_reply.origin?.type ?? null, origin_type: msg.external_reply.origin?.type ?? null, chat_id: msg.external_reply.chat?.id ?? null, chat_type: msg.external_reply.chat?.type ?? null, message_id: msg.external_reply.message_id ?? null } : null,
     quote_text: hasQuote ? truncateCodeUnits(msg.quote.text, 1000).text : null,
-    reply_to: replyTo ? { message_id: replyTo.message_id ?? null, from_id: replyTo.from?.id ?? null, is_bot: Boolean(replyTo.from?.is_bot), text: typeof replyTo.text === "string" ? truncateCodeUnits(replyTo.text, 1000).text : null } : null,
+    quote_position: hasQuote && Number.isSafeInteger(msg.quote.position) ? msg.quote.position : null,
+    quote_is_manual: hasQuote ? msg.quote.is_manual === true : false,
+    reply_to: replyTo ? { message_id: replyTo.message_id ?? null, thread_id: normalizeThreadId(replyTo.message_thread_id), from_id: replyTo.from?.id ?? null, is_bot: Boolean(replyTo.from?.is_bot), text: typeof replyTo.text === "string" ? truncateCodeUnits(replyTo.text, 1000).text : typeof replyTo.caption === "string" ? truncateCodeUnits(replyTo.caption, 1000).text : null } : null,
     command,
     command_args: commandArgs,
     command_trusted: commandTrusted,
@@ -388,6 +397,8 @@ function normalizeCallback(cq, update, name, data, { receivedAt }) {
     chat_type: chat.type ?? "unknown",
     chat_type_label: chatTypeLabel(chat.type),
     message_id: message.message_id ?? null,
+    thread_id: normalizeThreadId(message.message_thread_id),
+    is_topic_message: message.is_topic_message === true,
     from_id: from.id,
     received_at: receivedAt,
     sent_at: new Date(receivedAt).toISOString(),
@@ -405,6 +416,12 @@ function normalizeCallback(cq, update, name, data, { receivedAt }) {
     is_command: true,
     command: `cmd:${name}`,
     command_args: null,
+    relay_source: null,
+    external_reply: null,
+    quote_text: null,
+    quote_position: null,
+    quote_is_manual: false,
+    reply_to: null,
     command_trusted: true,
     is_stop: false,
     is_wake: false,
@@ -662,7 +679,7 @@ export async function sendTextMessage(
   token,
   chatId,
   text,
-  { fetchImpl = globalThis.fetch, timeoutMs = 5000 } = {},
+  { fetchImpl = globalThis.fetch, timeoutMs = 5000, threadId = null } = {},
 ) {
   if (
     typeof token !== "string" ||
@@ -685,6 +702,9 @@ export async function sendTextMessage(
           chat_id: chatId,
           text,
           disable_web_page_preview: true,
+          ...(normalizeThreadId(threadId) !== null
+            ? { message_thread_id: normalizeThreadId(threadId) }
+            : {}),
         }),
         signal: controller.signal,
       },

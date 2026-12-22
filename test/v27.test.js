@@ -194,7 +194,7 @@ test("getMe verification produces unguessable code and t.me deep link; failures 
     );
     assert.equal(response.status, 200);
     const data = await response.json();
-    assert.equal(VERSION, "3.9.0");
+    assert.equal(VERSION, "3.10.0");
     assert.match(data.code, /^acct-a-id_[0-9a-f]{36}$/);
     // v3.1：识别码必须只含 Telegram /start 深链允许的字符（点号会被丢弃）。
     assert.match(data.code, /^[A-Za-z0-9_-]+$/);

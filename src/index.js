@@ -310,13 +310,20 @@ function parseChatId(value) {
   if (typeof value === "string" && /^-?\d{1,20}$/.test(value.trim())) { const n = Number(value.trim()); return Number.isSafeInteger(n) && n !== 0 ? n : null; }
   return null;
 }
+function parseThreadId(value) {
+  if (value === undefined || value === null) return { ok: true, threadId: null };
+  const n = typeof value === "string" && /^\d{1,20}$/.test(value.trim()) ? Number(value.trim()) : value;
+  return Number.isSafeInteger(n) && n > 0
+    ? { ok: true, threadId: n }
+    : { ok: false, threadId: null };
+}
 function clampHops(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return 0;
   return Math.min(3, Math.max(0, Math.floor(n)));
 }
 
-async function broadcastReply(env, accountId, chatId, text, hops) {
+async function broadcastReply(env, accountId, chatId, text, hops, threadId = null) {
   // v3.8 P0: private chats are never broadcast, regardless of client procedure.
   if (!(chatId < 0)) return [];
   const targets = loadAccounts(env).accounts
@@ -326,7 +333,7 @@ async function broadcastReply(env, accountId, chatId, text, hops) {
   const relayed = [];
   for (const target of targets) {
     const rand = new Uint32Array(1); crypto.getRandomValues(rand);
-    const update = { update_id: -(rand[0] % 2147483647 + 1), message: { message_id: 0, date: Math.floor(Date.now() / 1000), chat: { id: chatId, type: "supergroup" }, from: { id: 0, is_bot: true, first_name: accountId, username: accountId }, text: fitContentWithMarker(`[群广播·${accountId} 的回复·hops=${hops + 1}] ${text}`, 3500, text.length) } };
+    const update = { update_id: -(rand[0] % 2147483647 + 1), message: { message_id: 0, date: Math.floor(Date.now() / 1000), chat: { id: chatId, type: "supergroup" }, from: { id: 0, is_bot: true, first_name: accountId, username: accountId }, ...(threadId !== null ? { message_thread_id: threadId, is_topic_message: true } : {}), text: fitContentWithMarker(`[群广播·${accountId} 的回复·hops=${hops + 1}] ${text}`, 3500, text.length) } };
     try { const resp = await postToDo(env, target.account_id, "/ingest-relay", update, accountId); if (resp.ok) { const d = await resp.json().catch(() => ({})); if (!d.result || d.result === "accepted") relayed.push(target.account_id); } } catch {}
   }
   return relayed;
@@ -342,13 +349,14 @@ async function handleRelay(request, env, accountId) {
   const chatId = parseChatId(body?.chat_id);
   const text = typeof body?.text === "string" ? body.text.trim() : "";
   const hops = clampHops(body?.hops);
-  if (chatId === null || !text) return json({ ok: false, error: "bad_request" }, 400);
+  const thread = parseThreadId(body?.thread_id);
+  if (chatId === null || !text || !thread.ok) return json({ ok: false, error: "bad_request" }, 400);
   if (!(chatId < 0)) return json({ ok: true, relayed: [], reason: "private_not_broadcast" }, 200);
   if (![...auth.account.allowed_chat_ids].includes(String(chatId))) return json({ ok: false, error: "chat_not_allowed" }, 403);
   if (hops >= 3) return json({ ok: true, relayed: [], reason: "hop_limit" }, 200);
   if (!getNamespace(env)) return json({ ok: false, error: "server_misconfigured" }, 500);
-  const relayed = await broadcastReply(env, accountId, chatId, text, hops);
-  return json({ ok: true, relayed }, 200);
+  const relayed = await broadcastReply(env, accountId, chatId, text, hops, thread.threadId);
+  return json({ ok: true, relayed, thread_id: thread.threadId }, 200);
 }
 
 
@@ -364,12 +372,13 @@ async function handleReply(request, env, accountId) {
   const chatId = parseChatId(body?.chat_id);
   const text = typeof body?.text === "string" ? body.text.trim() : "";
   const hops = clampHops(body?.hops);
-  if (chatId === null || !text) return json({ ok: false, error: "bad_request" }, 400);
+  const thread = parseThreadId(body?.thread_id);
+  if (chatId === null || !text || !thread.ok) return json({ ok: false, error: "bad_request" }, 400);
   if (![...auth.account.allowed_chat_ids].includes(String(chatId))) return json({ ok: false, error: "chat_not_allowed" }, 403);
-  const sent = await sendTextMessage(auth.account.bot_token, chatId, fitContentWithMarker(text, 4096, text.length));
+  const sent = await sendTextMessage(auth.account.bot_token, chatId, fitContentWithMarker(text, 4096, text.length), { threadId: thread.threadId });
   if (!sent.ok) return json({ ok: false, error: sent.error }, 502);
-  const relayed = hops >= 3 ? [] : await broadcastReply(env, accountId, chatId, text, hops);
-  return json({ ok: true, message_id: sent.message_id, relayed }, 200);
+  const relayed = hops >= 3 ? [] : await broadcastReply(env, accountId, chatId, text, hops, thread.threadId);
+  return json({ ok: true, message_id: sent.message_id, relayed, thread_id: thread.threadId }, 200);
 }
 
 /**

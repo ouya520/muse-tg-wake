@@ -1,4 +1,4 @@
-# muse-tg-wake（多账号版 v3.9.0）
+# muse-tg-wake（多账号版 v3.10.0）
 
 v3.9.0 全面检查第一+第二阶段修复：识别恢复 origin 校验/快照恢复、Secret 回滚 DELETE、install.sh 前置 python3/原子生成/失败 break/curl --config 超时、Access iss https、安装命令 stdin、广播 relay untrusted 身份与 DO 10/min 去重限流、/stop 30s 兜底与死信重放、请求体上限与 queue/presence/ack/webhook 限流、typing 锁外 waitUntil、admin CSRF、webhook secret 校验、@bot_username 校验、external_reply/quote/reply_to 不可信。ACCOUNTS_JSON 每账号可加可选 `bot_username`（不带 @）以校验群命令 @后缀；未配置时带后缀命令入队但不执行。v3.8.1 加固：未 ack 批次绝不被 200 条硬截断淘汰（优先清理已 ack、超限保留并告警，90 秒兜底邮件不丢）；install.sh 的 ack 仅在 HTTP 200 时推进游标、非 200 保留游标重试，queue-secret 支持 stdin/环境变量/文件读取（参数方式兼容但会提醒暴露风险），hook 占位符改字面量替换（路径含 `|`、`&`、`\` 不损坏脚本）；`/relay` 与 `/reply` 按实际读取字节硬限 16KB，chunked/无 Content-Length 也拦。v3.8 安全/可靠性修复：服务端禁止私聊广播（/reply 私聊只发不广播、/relay 私聊不转发且校验源白名单）、hops 钳制 0–3 防负数绕循环、install.sh 处理成功才 seen/ack 且队列干净才报 presence、未 ack 批次不被 20 批上限淘汰、兜底邮件死信 10 分钟后重试、presence 10 秒节流、管理页 Access iss 必填且强制 https、relay/reply 请求体上限。v3.7：在线跳过邮件的批次 90 秒未 ack 补发唤醒邮件。v3.6：一键回复广播 /reply。v3.5：群广播中继 /relay。v3.4：轮换队列密钥。
 

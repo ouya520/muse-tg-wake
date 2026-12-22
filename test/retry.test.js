@@ -62,7 +62,7 @@ test("mail failure retries with exponential backoff and stable Idempotency-Key u
   assert.equal(state.sent_batches.length, 1);
   assert.equal(state.sent_batches[0].batch_id, key1);
   assert.equal(state.cooldown_until, T0 + 14000 + 75000);
-  assert.equal(harness.storage.alarm, null);
+  assert.ok(harness.storage.alarm > T0, "v3.10 retention alarm scheduled");
 });
 
 test("retry cap: after MAX_SEND_ATTEMPTS the batch moves to dead_letters and stops retrying", async () => {
@@ -109,7 +109,7 @@ test("retry cap: after MAX_SEND_ATTEMPTS the batch moves to dead_letters and sto
   assert.deepEqual(dead.message_ids, [2]);
   assert.match(dead.subject, /^\[TG唤醒\]\[BRIDGE\]\[acct-a\] 1条 /);
   assert.equal(dead.batch_id, fetchMock.resendCalls[0].headers["Idempotency-Key"]);
-  assert.equal(harness.storage.alarm, null);
+  assert.ok(harness.storage.alarm > T0, "v3.10 retention alarm scheduled");
 
   await advance(harness, T0 + 200000);
   assert.equal(fetchMock.resendCalls.length, 3, "no retries after dead letter");
@@ -186,7 +186,7 @@ test("split batch retry: a succeeded part is never re-sent; only the failed part
   assert.equal(state.outbox.length, 0);
   assert.equal(state.sent_batches.length, 2);
   assert.equal(state.dead_letters.length, 0);
-  assert.equal(harness.storage.alarm, null);
+  assert.ok(harness.storage.alarm > T0, "v3.10 retention alarm scheduled");
 });
 
 test("missing send_email binding is recorded as a dead letter without leaking config", async () => {

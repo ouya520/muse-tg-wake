@@ -94,7 +94,7 @@ test("presence marks account online: wake mail skipped, batch only in queue with
   assert.equal(later.dead_letters.length, 0);
   assert.equal(later.outbox.length, 0);
   assert.equal(later.recent_batches[0].fallback_email_sent, true);
-  assert.equal(await harness.storage.getAlarm(), null);
+  assert.ok((await harness.storage.getAlarm()) > T0, "v3.10 retention alarm scheduled");
 });
 
 test("offline (no presence) still sends wake mail and marks mail_skipped_presence=false", async () => {
@@ -462,7 +462,7 @@ test("health stays unchanged in v2.3: no presence fields, version bumped", async
   const body = await response.json();
   assert.equal(response.status, 200);
   assert.equal(body.version, VERSION);
-  assert.equal(body.version, "3.9.0");
+  assert.equal(body.version, "3.10.0");
   assert.deepEqual(Object.keys(body).sort(), [
     "accounts",
     "mode",

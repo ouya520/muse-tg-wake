@@ -32,6 +32,9 @@ RETRY_MAX_MS = "300000"
 # v2.3 在线判定窗口：now - last_presence_at <= PRESENCE_TTL_MS 视为在线，
 # 此时聚合批次只进队列、跳过唤醒邮件（默认 30000ms，代码内限制 0-3600000ms）。
 PRESENCE_TTL_MS = "30000"
+# 防漏回报警邮件开关（v3.11）：默认关；设 "1" 开启（分级+去抖后才发，
+# 载荷只含批次/时长/积压数）。线上已开时安全部署须保留该 plain var。
+ALERTS_ENABLED = "0"
 
 # 管理页（v2.2）使用的非敏感变量（占位符，部署前替换）。
 # CF_API_TOKEN 与 ADMIN_SECRET 是 Secret，不要写在这里，用 `wrangler secret put` 注入。

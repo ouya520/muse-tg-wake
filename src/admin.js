@@ -19,6 +19,8 @@ import {
 } from "./telegram.js";
 import { sanitizeMailError, sendWakeMail } from "./mail.js";
 import { runGroupPermissionChecks } from "./group-permission-check.js";
+import { buildSelfCheck, renderSelfCheck } from "./ops-selfcheck.js";
+import { VERSION } from "./config.js";
 import { readJsonLimited } from "./body.js";
 import { constantTimeEqual, randomToken } from "./secure.js";
 import {
@@ -2884,4 +2886,68 @@ export async function restoreIdentifyWebhook(
 
   await postIdentifyDo(env, code, "/identify/restore-done", { code });
   return { ok: true, restored: true, restored_url: original.url || null };
+}
+
+/**
+ * GET /admin/self-check：一键自检（只读）。
+ * 汇总 health 版本、每账号 Webhook pending/last_error、DO 队列未 ack/presence、
+ * 账号 enabled，红绿灯输出。只调 getWebhookInfo 与 DO /status，
+ * 不显示密钥、不重启任何东西、不改任何设置。
+ */
+export async function handleAdminSelfCheck(
+  request,
+  env,
+  { fetchImpl = globalThis.fetch, now = Date.now() } = {},
+) {
+  const auth = await authorizeAdmin(request, env, { fetchImpl, now });
+  if (!auth.ok) return json({ ok: false, error: auth.error }, auth.status);
+  const nowMs = typeof now === "function" ? now() : now;
+  const { accounts, errors } = loadAccounts(env);
+  const reports = [];
+  for (const summary of accounts) {
+    const account = resolveAccount(env, summary.account_id);
+    let webhook = null;
+    if (account?.bot_token) {
+      try {
+        const info = await getTelegramWebhookInfo(account.bot_token, { fetchImpl });
+        webhook = {
+          pending_update_count: info.pending_update_count ?? 0,
+          last_error_message: info.last_error_message ?? null,
+          last_error_date: info.last_error_date ?? null,
+          url_set: Boolean(info.url),
+        };
+      } catch {
+        webhook = null;
+      }
+    }
+    let status = null;
+    try {
+      const namespace = env?.WAKE_DO;
+      if (namespace && typeof namespace.idFromName === "function" && typeof namespace.get === "function") {
+        const stub = namespace.get(namespace.idFromName(doNameForAccount(summary.account_id)));
+        const res = await stub.fetch(
+          new Request("https://wake-do.internal/status", {
+            method: "GET",
+            headers: { [ACCOUNT_HEADER]: summary.account_id },
+          }),
+        );
+        if (res && res.ok) status = await res.json();
+      }
+    } catch {
+      status = null;
+    }
+    reports.push({
+      account_id: summary.account_id,
+      enabled: Boolean(summary.enabled),
+      webhook,
+      status,
+    });
+  }
+  const report = buildSelfCheck({
+    version: VERSION,
+    healthOk: errors.length === 0,
+    accounts: reports,
+    now: nowMs,
+  });
+  return json({ ok: true, report, text: renderSelfCheck(report) });
 }

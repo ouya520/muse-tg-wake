@@ -1,5 +1,5 @@
 export const SERVICE_NAME = "muse-tg-wake";
-export const VERSION = "3.10.0";
+export const VERSION = "3.11.1";
 
 /** 每个账号一个独立 DO 实例；DO 名称由 account_id 派生，保证队列/去重/冷却/重试按账号隔离。 */
 export const DO_NAME_PREFIX = "muse-tg-wake:account:";
@@ -139,6 +139,11 @@ export function loadConfig(env = {}) {
     typingTimeoutMs: DEFAULT_CONFIG.typingTimeoutMs,
     presenceTtlMs,
     fallbackMailMs,
+    // 防漏回报警邮件开关：默认关（不改变现行行为），验收部署时显式
+    // ALERTS_ENABLED=1/true/on 开启；开启后仍经分级+去抖才发。
+    alertsEnabled: ["1", "true", "on"].includes(
+      String(env.ALERTS_ENABLED ?? "").trim().toLowerCase(),
+    ),
   };
 }
 

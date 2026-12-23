@@ -10,6 +10,7 @@ import {
 } from "./config.js";
 import { buildBatches, sanitizeMailError, sendWakeMail } from "./mail.js";
 import { nextRetentionAlarmAt, retentionStats, sweepRetention } from "./retention.js";
+import { alertDecision, evaluateBacklog, nextAlertCheckAt, renderAlertText } from "./ops-alerts.js";
 import {
   answerCallbackQuery,
   parseUpdate,
@@ -109,7 +110,7 @@ export function trimRecentBatches(state, warn = console.warn) {
   return unacked;
 }
 
-export function computeNextAlarm(state, now, fallbackMailMs = 90000) {
+export function computeNextAlarm(state, now, fallbackMailMs = 90000, alertsEnabled = false) {
   const candidates = [];
   if (state.outbox.length > 0) {
     const head = state.outbox[0];
@@ -141,6 +142,11 @@ export function computeNextAlarm(state, now, fallbackMailMs = 90000) {
     now,
   );
   if (typeof retentionNext === "number") candidates.push(Math.max(retentionNext, now));
+  // 防漏回报警：未 ack 批次到达下一等级阈值时唤醒检查（去抖在 _processAlarm）。
+  if (alertsEnabled) {
+    const alertNext = nextAlertCheckAt(state.recent_batches || [], now);
+    if (typeof alertNext === "number") candidates.push(Math.max(alertNext, now));
+  }
   return candidates.length ? Math.min(...candidates) : null;
 }
 
@@ -202,7 +208,7 @@ export class WakeCoordinator {
   }
 
   async _schedule(state, now) {
-    const next = computeNextAlarm(state, now, this.config.fallbackMailMs);
+    const next = computeNextAlarm(state, now, this.config.fallbackMailMs, this.config.alertsEnabled);
     if (next === null) {
       await this.storage.deleteAlarm();
       return;
@@ -390,6 +396,7 @@ export class WakeCoordinator {
   async _processAlarm(now) {
     let toSend = null;
     let account = null;
+    let alertToSend = null;
 
     await this._exclusive(async () => {
       const state = await this._load();
@@ -416,6 +423,24 @@ export class WakeCoordinator {
 
       // v3.10 retention sweep (7d queue / 30d dead-letter metadata cap).
       sweepRetention(state, now, { maxAttempts: this.config.maxSendAttempts });
+      // 防漏回/慢回报警：只评估批次元数据，去抖状态持久化在 state.alert_state。
+      if (this.config.alertsEnabled) {
+        const decision = alertDecision(
+          { batches: state.recent_batches || [], pendingCount: state.pending.length, now },
+          state.alert_state || null,
+        );
+        state.alert_state = decision.next_state;
+        if (decision.notify) {
+          alertToSend = {
+            batch_id: `alert-${account.account_id}-${now}-${decision.notify}`,
+            subject: decision.notify === "recovery"
+              ? `[TG报警恢复][${account.account_id}] 积压已清空`
+              : `[TG报警][${account.account_id}] L${decision.payload.level} 未ack ${decision.payload.unacked_count} 最久 ${decision.payload.oldest_age_sec}s`,
+            text: renderAlertText(account.account_id, decision.payload),
+          };
+        }
+        await this._save(state);
+      }
       if (
         state.pending.length > 0 &&
         this._canFlushPending(state, now)
@@ -495,6 +520,16 @@ export class WakeCoordinator {
       }
     });
 
+    if (alertToSend && account) {
+      try {
+        await sendWakeMail(this.env, alertToSend, account, {
+          fetchImpl: this.deps.fetch,
+          timeoutMs: this.config.sendTimeoutMs,
+        });
+      } catch {
+        // 报警邮件失败不影响主链路；去抖状态已落盘，下一等级/冷却后重试。
+      }
+    }
     if (!toSend) return;
 
     let outcome;
@@ -734,6 +769,18 @@ export class WakeCoordinator {
             }
           : null,
         retention: retentionStats(state, this.deps.now(), { maxAttempts: this.config.maxSendAttempts }),
+        // 一键自检用：未 ack 数/最久时长/积压/报警等级（只含计数，不含正文）。
+        ...(() => {
+          const evaluation = evaluateBacklog(
+            { batches: list, pendingCount: Array.isArray(state.pending) ? state.pending.length : 0, now: this.deps.now() },
+          );
+          return {
+            unacked_count: evaluation.unacked_count,
+            pending_count: evaluation.pending_count,
+            oldest_unacked_age_sec: evaluation.oldest_age_sec,
+            alert_level: evaluation.level,
+          };
+        })(),
       },
       { status: 200 },
     );

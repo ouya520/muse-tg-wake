@@ -445,5 +445,5 @@ test("v2.9 admin page exposes defaults/optional labels/copy button without secre
   for (const value of [DEFAULT_KEY, NEW_KEY, "must-not-appear-placeholder-v29"]) {
     assert.equal(html.includes(value), false, `leaked ${value}`);
   }
-  assert.equal(VERSION, "3.10.0");
+  assert.equal(VERSION, "3.11.1");
 });

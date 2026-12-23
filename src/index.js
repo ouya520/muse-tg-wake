@@ -5,6 +5,7 @@ import {
   resolveAccount,
   loadAccounts,
   summarizeAccounts,
+  loadConfig,
 } from "./config.js";
 import { ACCOUNT_HEADER, RELAY_HEADER, WakeCoordinator } from "./durable-object.js";
 import { readBodyLimited, readJsonLimited as readJsonLimitedImpl } from "./body.js";
@@ -21,6 +22,7 @@ import {
   handleAdminIdentifyRead,
   handleAdminPage,
   handleAdminSaveDefaults,
+  handleAdminSelfCheck,
 } from "./admin.js";
 import { handleSetupPage } from "./setup.js";
 import { handleIdentifyWebhook } from "./identify-webhook.js";
@@ -435,6 +437,7 @@ function handleHealth(env) {
     version: VERSION,
     status: accounts.config_ok ? "ok" : "degraded",
     mode: "telegram-webhook-wake-relay",
+    alerts_enabled: loadConfig(env).alertsEnabled,
     accounts: {
       enabled: accounts.enabled,
       total: accounts.total,
@@ -498,6 +501,15 @@ export default {
         });
       }
       return handleAdminPage(request, env);
+    }
+
+    if (url.pathname === "/admin/self-check") {
+      if (request.method !== "GET") {
+        return json({ ok: false, error: "method_not_allowed" }, 405, {
+          allow: "GET",
+        });
+      }
+      return handleAdminSelfCheck(request, env);
     }
 
     if (url.pathname === "/admin/accounts") {

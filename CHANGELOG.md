@@ -1,5 +1,13 @@
 # Changelog
 
+## v3.12.1
+- 轻量清理：ops-context 串题清单文字核实为干净中文（记忆中的旧状态先核实再用）；
+  docs/ops-four-items 同步报警 env 阈值与 ALERT_TELEGRAM_CHAT_ID 第二通道说明。
+- config 报警阈值单调性校验（L1 < L2 < L3，异常整组回退默认并打日志）；
+  ALERT_TELEGRAM_CHAT_ID 基础格式校验（异常回退不启用并打日志，不崩溃、不打印值）。
+- safe-deploy 版本一致性断言（config/package/README）与 compatibility_date/flags
+  继承线上 settings；部署后 health 版本须与本地一致。
+
 ## v3.12.0
 - 自动换旁聊规程进 install.sh/WAKE-HANDLING 与 README（上下文 60% 开新旁聊带摘要通知主人）。
 - planContext 强制判定：唤醒处理先判定 reason 再决定读不读日志。

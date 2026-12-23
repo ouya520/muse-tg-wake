@@ -43,7 +43,7 @@ test("v2.4 wrangler.toml contains all one-click deploy key fields and placeholde
 });
 
 test("runtime config honors the v2.4 one-click defaults", () => {
-  assert.equal(VERSION, "3.12.0");
+  assert.equal(VERSION, "3.12.1");
   const config = loadConfig({
     DEBOUNCE_MS: "3000",
     MAX_DEBOUNCE_MS: "10000",

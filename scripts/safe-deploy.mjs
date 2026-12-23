@@ -15,6 +15,24 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+// 版本一致性断言（v3.12.1）：config VERSION = package.json = README 标题，
+// 不一致在读 token/上传前直接中止，防推仓与部署版本漂移。
+function assertVersionConsistency() {
+  const configSrc = readFileSync(join(root, "src", "config.js"), "utf8");
+  const configVersion = configSrc.match(/VERSION\s*=\s*"([^"]+)"/)?.[1] || "";
+  const packageVersion = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version || "";
+  const readmeFirstLine = readFileSync(join(root, "README.md"), "utf8").split("\n", 1)[0];
+  const readmeVersion = readmeFirstLine.match(/v(\d+\.\d+\.\d+)/)?.[1] || "";
+  if (!configVersion || configVersion !== packageVersion || configVersion !== readmeVersion) {
+    console.error(
+      `safe-deploy: 版本不一致 config=${configVersion || "?"} package=${packageVersion || "?"} readme=${readmeVersion || "?"}，中止`,
+    );
+    process.exit(1);
+  }
+  return configVersion;
+}
+const version = assertVersionConsistency();
 const apply = process.argv.includes("--apply");
 const token = process.env.CF_API_TOKEN || "";
 const accountId = process.env.CF_ACCOUNT_ID || "";
@@ -52,14 +70,25 @@ if (process.env.ALERTS_ENABLED !== undefined) {
 }
 
 const moduleFiles = readdirSync(join(root, "src")).filter((f) => f.endsWith(".js")).sort();
+// compatibility_date/flags 继承线上 settings（v3.12.1），读不到才回退模板默认值，
+// 防部署悄悄改变运行时兼容语义。
+const onlineCompatDate = settings?.result?.compatibility_date;
+const compatibilityDate = /^\d{4}-\d{2}-\d{2}$/.test(String(onlineCompatDate || ""))
+  ? String(onlineCompatDate)
+  : "2025-05-01";
+if (compatibilityDate !== onlineCompatDate) {
+  console.log("compatibility_date 线上读不到，回退 2025-05-01");
+}
+const onlineCompatFlags = settings?.result?.compatibility_flags;
 const metadata = {
   main_module: "index.js",
-  compatibility_date: "2025-05-01",
+  compatibility_date: compatibilityDate,
+  ...(Array.isArray(onlineCompatFlags) ? { compatibility_flags: onlineCompatFlags } : {}),
   bindings: [...nextVars, ...otherBindings],
   keep_bindings: ["secret_text", "secret_key"],
 };
 
-console.log(`worker=${workerName} modules=${moduleFiles.length} plain_vars=${nextVars.map((b) => b.name).join(",")}`);
+console.log(`worker=${workerName} version=${version} compatibility_date=${compatibilityDate} modules=${moduleFiles.length} plain_vars=${nextVars.map((b) => b.name).join(",")}`);
 console.log(`keep_bindings=secret_text,secret_key other_bindings=${otherBindings.map((b) => `${b.type}:${b.name}`).join(",") || "-"}`);
 if (!apply) {
   console.log("dry-run：未上传。确认无误后加 --apply。");
@@ -77,7 +106,7 @@ console.log("上传成功，核 health…");
 const healthRes = await fetch(`${baseUrl}/health`);
 const health = await healthRes.json().catch(() => null);
 console.log(`health HTTP ${healthRes.status} version=${health?.version} enabled=${health?.accounts?.enabled}/${health?.accounts?.total} alerts_enabled=${health?.alerts_enabled}`);
-if (!health?.ok || health.accounts?.enabled !== health.accounts?.total) {
+if (!health?.ok || health.version !== version || health.accounts?.enabled !== health.accounts?.total) {
   fail("health 验收异常，立即人工核对（可能需回滚到上一版本）");
 }
 console.log("部署完成。推仓与部署同版本：git tag v<version> 并推送。");

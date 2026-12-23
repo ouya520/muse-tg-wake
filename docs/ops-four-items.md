@@ -19,9 +19,14 @@ poller/旧 hook、不恢复每日巡检。现行机制（Webhook 入站、DO 队
   `computeNextAlarm` 增加下一等级阈值唤醒；`ALERTS_ENABLED=1/true/on`
   显式开启（默认关，不改变现行行为；自检里的 alert_level 不受开关影响）。DO `/status` 新增 `unacked_count/pending_count/
   oldest_unacked_age_sec/alert_level`。
-- 没做：报警不走 Telegram 私聊（避免和被报警的链路同生共死）；阈值写死
-  在 `ALERT_DEFAULTS`，未做面板可调。集成时 qq25 要改：部署决定时设 env
-  `ALERTS_ENABLED=1` 才真正发报警邮件。
+- 可调（v3.12.0 起，v3.12.1 补校验）：阈值经 env
+  `ALERT_L1/L2/L3_AGE_SEC`、`ALERT_L1/L2/L3_BACKLOG`、`ALERT_COOLDOWN_MS`
+  覆盖，未设用默认 L1 180s/5、L2 600s/10、L3 1800s/20；须满足
+  L1 < L2 < L3（时长与积压两维严格递增），异常时整组回退默认并打日志，
+  不崩溃。报警第二通道已支持：设 `ALERT_TELEGRAM_CHAT_ID`（整数 chat_id，
+  私聊为正、群为负）后报警同时私聊该 chat（用本账号 bot_token 发送），
+  格式异常时回退为不启用第二通道并打日志；不设则只有邮件。集成时 qq25
+  要改：部署决定时设 env `ALERTS_ENABLED=1` 才真正发报警邮件。
 
 ## 2. 省 Token / 防跑题
 

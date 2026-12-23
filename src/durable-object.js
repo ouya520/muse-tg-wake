@@ -15,6 +15,7 @@ import {
   answerCallbackQuery,
   parseUpdate,
   sendChatAction,
+  sendTextMessage,
 } from "./telegram.js";
 
 export const ACCOUNT_HEADER = "x-muse-account-id";
@@ -110,7 +111,7 @@ export function trimRecentBatches(state, warn = console.warn) {
   return unacked;
 }
 
-export function computeNextAlarm(state, now, fallbackMailMs = 90000, alertsEnabled = false) {
+export function computeNextAlarm(state, now, fallbackMailMs = 90000, alertsEnabled = false, alertLevels = undefined) {
   const candidates = [];
   if (state.outbox.length > 0) {
     const head = state.outbox[0];
@@ -144,7 +145,7 @@ export function computeNextAlarm(state, now, fallbackMailMs = 90000, alertsEnabl
   if (typeof retentionNext === "number") candidates.push(Math.max(retentionNext, now));
   // 防漏回报警：未 ack 批次到达下一等级阈值时唤醒检查（去抖在 _processAlarm）。
   if (alertsEnabled) {
-    const alertNext = nextAlertCheckAt(state.recent_batches || [], now);
+    const alertNext = nextAlertCheckAt(state.recent_batches || [], now, { levels: alertLevels });
     if (typeof alertNext === "number") candidates.push(Math.max(alertNext, now));
   }
   return candidates.length ? Math.min(...candidates) : null;
@@ -208,7 +209,7 @@ export class WakeCoordinator {
   }
 
   async _schedule(state, now) {
-    const next = computeNextAlarm(state, now, this.config.fallbackMailMs, this.config.alertsEnabled);
+    const next = computeNextAlarm(state, now, this.config.fallbackMailMs, this.config.alertsEnabled, this.config.alertLevels);
     if (next === null) {
       await this.storage.deleteAlarm();
       return;
@@ -428,6 +429,7 @@ export class WakeCoordinator {
         const decision = alertDecision(
           { batches: state.recent_batches || [], pendingCount: state.pending.length, now },
           state.alert_state || null,
+          { levels: this.config.alertLevels, cooldownMs: this.config.alertCooldownMs },
         );
         state.alert_state = decision.next_state;
         if (decision.notify) {
@@ -528,6 +530,16 @@ export class WakeCoordinator {
         });
       } catch {
         // 报警邮件失败不影响主链路；去抖状态已落盘，下一等级/冷却后重试。
+      }
+      // 第二通道（可选）：ALERT_TELEGRAM_CHAT_ID 配置后同步私聊报警。
+      if (this.config.alertTelegramChatId && account.bot_token) {
+        try {
+          await sendTextMessage(account.bot_token, this.config.alertTelegramChatId, alertToSend.text, {
+            fetchImpl: this.deps.fetch,
+          });
+        } catch {
+          // 第二通道失败不影响主链路与邮件报警。
+        }
       }
     }
     if (!toSend) return;
@@ -773,6 +785,7 @@ export class WakeCoordinator {
         ...(() => {
           const evaluation = evaluateBacklog(
             { batches: list, pendingCount: Array.isArray(state.pending) ? state.pending.length : 0, now: this.deps.now() },
+            { levels: this.config.alertLevels },
           );
           return {
             unacked_count: evaluation.unacked_count,

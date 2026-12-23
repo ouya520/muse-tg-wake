@@ -1,5 +1,5 @@
 export const SERVICE_NAME = "muse-tg-wake";
-export const VERSION = "3.11.1";
+export const VERSION = "3.12.0";
 
 /** 每个账号一个独立 DO 实例；DO 名称由 account_id 派生，保证队列/去重/冷却/重试按账号隔离。 */
 export const DO_NAME_PREFIX = "muse-tg-wake:account:";
@@ -144,6 +144,16 @@ export function loadConfig(env = {}) {
     alertsEnabled: ["1", "true", "on"].includes(
       String(env.ALERTS_ENABLED ?? "").trim().toLowerCase(),
     ),
+    // 报警分级阈值可调（env 覆盖，非法/缺失用默认；单位秒/条）。
+    alertLevels: [
+      { level: 1, minAgeSec: clamp(intFromEnv(env, "ALERT_L1_AGE_SEC", 180), 30, 86400), minBacklog: clamp(intFromEnv(env, "ALERT_L1_BACKLOG", 5), 1, 1000) },
+      { level: 2, minAgeSec: clamp(intFromEnv(env, "ALERT_L2_AGE_SEC", 600), 30, 86400), minBacklog: clamp(intFromEnv(env, "ALERT_L2_BACKLOG", 10), 1, 1000) },
+      { level: 3, minAgeSec: clamp(intFromEnv(env, "ALERT_L3_AGE_SEC", 1800), 30, 86400), minBacklog: clamp(intFromEnv(env, "ALERT_L3_BACKLOG", 20), 1, 1000) },
+    ],
+    alertCooldownMs: clamp(intFromEnv(env, "ALERT_COOLDOWN_MS", 900000), 60000, 86400000),
+    // 报警第二通道（可选）：设 ALERT_TELEGRAM_CHAT_ID 后报警同时私聊该 chat，
+    // 用本账号 bot_token 发送；不设则只有邮件。chat_id 非密钥。
+    alertTelegramChatId: String(env.ALERT_TELEGRAM_CHAT_ID ?? "").trim(),
   };
 }
 

@@ -399,6 +399,7 @@ export const RATE_LIMITS = {
   presence: 120,
   ack: 120,
   webhook: 600,
+  health: 120,
 };
 const rateBuckets = new Map();
 
@@ -465,6 +466,7 @@ export default {
     }
 
     if (url.pathname === "/health") {
+      if (!checkRateLimit(request, "health")) return rateLimited();
       if (request.method !== "GET") {
         return json({ ok: false, error: "method_not_allowed" }, 405, {
           allow: "GET",

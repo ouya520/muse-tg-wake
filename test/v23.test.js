@@ -462,7 +462,7 @@ test("health stays unchanged in v2.3: no presence fields, version bumped", async
   const body = await response.json();
   assert.equal(response.status, 200);
   assert.equal(body.version, VERSION);
-  assert.equal(body.version, "3.11.1");
+  assert.equal(body.version, "3.12.0");
   assert.equal(typeof body.alerts_enabled, "boolean");
   assert.deepEqual(Object.keys(body).sort(), [
     "accounts",

@@ -40,6 +40,8 @@ GROUP_CHAT_ENABLED = "0"
 # 私聊快速通道（v3.14）：默认开（不写即开）；关回旧去抖/冷却设 "0"。
 # PRIVATE_FAST_LANE = "1"
 # PRIVATE_FAST_LANE_MAX_PER_MIN = "30"
+# GAS 双通道（v3.15，默认关）：URL/密钥用 Secret 注入，不要写这里。
+# WAKE_GAS_ENABLED = "0"
 # 报警阈值（可选覆盖，默认 L1 180s/5、L2 600s/10、L3 1800s/20、冷却 900000ms）：
 # ALERT_L1_AGE_SEC = "180"
 # ALERT_TELEGRAM_CHAT_ID = ""  # 第二通道：设主人私聊 chat_id 后报警同步私聊

@@ -443,6 +443,7 @@ function handleHealth(env) {
     alerts_enabled: loadConfig(env).alertsEnabled,
     group_chat_enabled: loadConfig(env).groupChatEnabled,
     private_fast_lane: loadConfig(env).privateFastLane,
+    wake_gas_enabled: loadConfig(env).wakeGasEnabled,
     accounts: {
       enabled: accounts.enabled,
       total: accounts.total,

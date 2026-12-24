@@ -414,6 +414,64 @@ async function sendViaBinding(env, batch, account) {
   return { ok: true, channel: "send_email" };
 }
 
+export function gasChannelConfigured(env = {}) {
+  const enabled = ["1", "true", "on"].includes(
+    String(env.WAKE_GAS_ENABLED ?? "").trim().toLowerCase(),
+  );
+  const url = String(env.WAKE_GAS_WEBHOOK_URL ?? "").trim();
+  return enabled && /^https:\/\//.test(url) ? url : null;
+}
+
+/**
+ * Google Apps Script webhook 通道：POST 到 Apps Script doPost，
+ * 由 MailApp 发唤醒邮件到 wake_to。URL/共享密钥只读 env Secret，
+ * 不进邮件内容/错误/日志。样例脚本见 docs/gas-webhook.gs。
+ */
+async function sendViaGas(env, batch, account, { fetchImpl, timeoutMs }) {
+  const url = gasChannelConfigured(env);
+  if (!url) throw new MailError("gas_not_configured");
+  const doFetch = fetchImpl || globalThis.fetch;
+  const headers = { "Content-Type": "application/json" };
+  const secret = String(env.WAKE_GAS_SECRET ?? "").trim();
+  if (secret) headers["x-wake-secret"] = secret;
+  let response;
+  try {
+    response = await fetchWithTimeout(
+      doFetch,
+      url,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          to: account.wake_to,
+          from: account.wake_from,
+          subject: batch.subject,
+          text: batch.text,
+          batch_id: batch.batch_id,
+          account_id: account.account_id ?? batch.account_id ?? null,
+          ...(secret ? { secret } : {}),
+        }),
+      },
+      timeoutMs,
+    );
+  } catch (error) {
+    throw new MailError(
+      error?.name === "AbortError" ? "gas_timeout" : "gas_network_error",
+    );
+  }
+  if (!response || response.ok !== true) {
+    throw new MailError(`gas_http_${response?.status ?? 0}`);
+  }
+  // Apps Script 返回 JSON {ok:true}；解析失败按 HTTP 成功处理（兼容纯文本）。
+  try {
+    const data = await response.clone().json();
+    if (data && data.ok === false) throw new MailError("gas_rejected");
+  } catch (error) {
+    if (error instanceof MailError) throw error;
+  }
+  return { ok: true, channel: "gas" };
+}
+
 /**
  * 发送一封唤醒邮件。发信通道、收发地址、API Key 均来自路径对应的账号配置与按账号 Secret。
  * 不把任何密钥写入邮件内容或错误；Resend 通道带 Idempotency-Key=batch_id，
@@ -445,8 +503,26 @@ export async function sendWakeMail(
     throw new MailError("mail_config_missing:WAKE_TO");
   }
 
-  if (channel === "resend") {
-    return sendViaResend(env, batch, account, { fetchImpl, timeoutMs });
+  const primary =
+    channel === "resend"
+      ? () => sendViaResend(env, batch, account, { fetchImpl, timeoutMs })
+      : () => sendViaBinding(env, batch, account);
+
+  // 双通道：GAS 配置齐全时与主通道并行发，任一成功即成功（不重试另一通道；
+  // 两封都到靠 batch_id seen/ack 去重）；都失败抛主通道错误走现有重试。
+  // GAS 未开/配置缺失时完全走现有链路，不受影响。
+  if (!gasChannelConfigured(env)) return primary();
+  const results = await Promise.allSettled([
+    primary(),
+    sendViaGas(env, batch, account, { fetchImpl, timeoutMs }),
+  ]);
+  const succeeded = results.filter((r) => r.status === "fulfilled");
+  if (succeeded.length > 0) {
+    return {
+      ok: true,
+      channel: succeeded.map((r) => r.value.channel).join("+"),
+      channels: succeeded.map((r) => r.value.channel),
+    };
   }
-  return sendViaBinding(env, batch, account);
+  throw results[0].reason;
 }

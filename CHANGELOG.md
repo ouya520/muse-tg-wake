@@ -1,5 +1,8 @@
 # Changelog
 
+## v3.15.0
+- 唤醒双通道：可选 GAS webhook（默认关）与 Resend 并行，任一成功即成功。
+
 ## v3.14.1
 - 唤醒邮件正文顶部 ACTION_REQUIRED 执行指令 + DEDUP_RULE，主题 [需回复]/[STOP] 标记。
 

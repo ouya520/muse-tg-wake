@@ -1,5 +1,5 @@
 export const SERVICE_NAME = "muse-tg-wake";
-export const VERSION = "3.14.1";
+export const VERSION = "3.15.0";
 
 /** 每个账号一个独立 DO 实例；DO 名称由 account_id 派生，保证队列/去重/冷却/重试按账号隔离。 */
 export const DO_NAME_PREFIX = "muse-tg-wake:account:";
@@ -165,6 +165,12 @@ export function loadConfig(env = {}) {
       String(env.PRIVATE_FAST_LANE ?? "").trim().toLowerCase(),
     ),
     // 防滥用下限：快速通道每账号每分钟上限，超限回落旧攒批（不丢消息）。
+    // GAS 唤醒邮件第二通道：默认关；WAKE_GAS_ENABLED=1 且配了
+    // WAKE_GAS_WEBHOOK_URL（Secret）才并行发送，缺失不影响现有链路。
+    wakeGasEnabled:
+      ["1", "true", "on"].includes(
+        String(env.WAKE_GAS_ENABLED ?? "").trim().toLowerCase(),
+      ) && Boolean(String(env.WAKE_GAS_WEBHOOK_URL ?? "").trim()),
     privateFastLaneMaxPerMin: clamp(
       intFromEnv(env, "PRIVATE_FAST_LANE_MAX_PER_MIN", 30),
       1,

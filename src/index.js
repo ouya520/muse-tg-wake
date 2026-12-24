@@ -354,6 +354,7 @@ async function handleRelay(request, env, accountId) {
   const thread = parseThreadId(body?.thread_id);
   if (chatId === null || !text || !thread.ok) return json({ ok: false, error: "bad_request" }, 400);
   if (!(chatId < 0)) return json({ ok: true, relayed: [], reason: "private_not_broadcast" }, 200);
+  if (!loadConfig(env).groupChatEnabled) return json({ ok: true, relayed: [], reason: "group_disabled" }, 200);
   if (![...auth.account.allowed_chat_ids].includes(String(chatId))) return json({ ok: false, error: "chat_not_allowed" }, 403);
   if (hops >= 3) return json({ ok: true, relayed: [], reason: "hop_limit" }, 200);
   if (!getNamespace(env)) return json({ ok: false, error: "server_misconfigured" }, 500);
@@ -377,6 +378,7 @@ async function handleReply(request, env, accountId) {
   const thread = parseThreadId(body?.thread_id);
   if (chatId === null || !text || !thread.ok) return json({ ok: false, error: "bad_request" }, 400);
   if (![...auth.account.allowed_chat_ids].includes(String(chatId))) return json({ ok: false, error: "chat_not_allowed" }, 403);
+  if (chatId < 0 && !loadConfig(env).groupChatEnabled) return json({ ok: false, error: "group_disabled" }, 403);
   const sent = await sendTextMessage(auth.account.bot_token, chatId, fitContentWithMarker(text, 4096, text.length), { threadId: thread.threadId });
   if (!sent.ok) return json({ ok: false, error: sent.error }, 502);
   const relayed = hops >= 3 ? [] : await broadcastReply(env, accountId, chatId, text, hops, thread.threadId);
@@ -439,6 +441,7 @@ function handleHealth(env) {
     status: accounts.config_ok ? "ok" : "degraded",
     mode: "telegram-webhook-wake-relay",
     alerts_enabled: loadConfig(env).alertsEnabled,
+    group_chat_enabled: loadConfig(env).groupChatEnabled,
     accounts: {
       enabled: accounts.enabled,
       total: accounts.total,

@@ -35,6 +35,8 @@ PRESENCE_TTL_MS = "30000"
 # 防漏回报警邮件开关（v3.11）：默认关；设 "1" 开启（分级+去抖后才发，
 # 载荷只含批次/时长/积压数）。线上已开时安全部署须保留该 plain var。
 ALERTS_ENABLED = "0"
+# 群聊总开关（v3.13）：默认关（停群广播，私聊不变）；恢复群聊设 "1"。
+GROUP_CHAT_ENABLED = "0"
 # 报警阈值（可选覆盖，默认 L1 180s/5、L2 600s/10、L3 1800s/20、冷却 900000ms）：
 # ALERT_L1_AGE_SEC = "180"
 # ALERT_TELEGRAM_CHAT_ID = ""  # 第二通道：设主人私聊 chat_id 后报警同步私聊

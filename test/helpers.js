@@ -191,7 +191,7 @@ export const DEFAULT_ACCOUNT_DEF = Object.freeze({
  * - 共享 namespace 按 DO 名称分发到对应账号实例
  */
 export function createWorld(defs, options = {}) {
-  const env = { ...(options.env || {}) };
+  const env = { GROUP_CHAT_ENABLED: "1", ...(options.env || {}) };
   const entries = [];
   const byAccountId = new Map();
   const byDoName = new Map();
@@ -323,6 +323,7 @@ export function createHarness(overrides = {}) {
     "MAX_DEBOUNCE_MS",
     "COOLDOWN_MS",
     "PRESENCE_TTL_MS",
+    "GROUP_CHAT_ENABLED",
   ];
   for (const key of passthroughKeys) {
     if (Object.prototype.hasOwnProperty.call(envOverrides, key)) {

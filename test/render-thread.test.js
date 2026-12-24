@@ -139,7 +139,7 @@ async function replyCall(body) {
       { status: 200, headers: { "content-type": "application/json" } });
   };
   const env = {
-    ACCOUNTS_JSON: JSON.stringify(accounts),
+    GROUP_CHAT_ENABLED: "1", ACCOUNTS_JSON: JSON.stringify(accounts),
     QUEUE_FETCH_SECRET__ACCT_A: "qfs-placeholder-a", ALLOWED_USER_ID__ACCT_A: "111",
     ALLOWED_CHAT_IDS__ACCT_A: "111,-1001", TG_BOT_TOKEN__ACCT_A: "bot-token-placeholder",
     QUEUE_FETCH_SECRET__ACCT_B: "qfs-placeholder-b", ALLOWED_USER_ID__ACCT_B: "111",

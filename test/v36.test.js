@@ -6,7 +6,7 @@ test("v3.6 reply sends telegram and broadcasts in one call", async () => {
   const ingested = []; let tg = null;
   const orig = globalThis.fetch;
   globalThis.fetch = async (url, init) => { tg = { url: String(url), body: JSON.parse(init.body) }; return new Response(JSON.stringify({ ok: true, result: { message_id: 42 } }), { status: 200, headers: { "content-type": "application/json" } }); };
-  const e = { ACCOUNTS_JSON: JSON.stringify(accounts),
+  const e = { GROUP_CHAT_ENABLED: "1", ACCOUNTS_JSON: JSON.stringify(accounts),
     QUEUE_FETCH_SECRET__ACCT_A: "qfs-placeholder-a", ALLOWED_USER_ID__ACCT_A: "111", ALLOWED_CHAT_IDS__ACCT_A: "111,-1001", TG_BOT_TOKEN__ACCT_A: "bot-token-placeholder",
     QUEUE_FETCH_SECRET__ACCT_B: "qfs-placeholder-b", ALLOWED_USER_ID__ACCT_B: "111", ALLOWED_CHAT_IDS__ACCT_B: "111,-1001",
     WAKE_DO: { idFromName: (n) => n, get: (n) => ({ fetch: async (req) => { ingested.push({ name: n, body: await req.json() }); return new Response("{}", { status: 200 }); } }) } };

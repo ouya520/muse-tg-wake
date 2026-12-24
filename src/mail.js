@@ -325,6 +325,7 @@ export function buildBatches(
       text,
       message_ids: items.map((item) => item.event.message_id ?? null),
       thread_ids: items.map((item) => item.event.thread_id ?? null),
+      chat_types: items.map((item) => item.event.chat_type ?? "unknown"),
       attempts: 0,
       next_attempt_at: 0,
       last_error: null,

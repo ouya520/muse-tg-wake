@@ -19,6 +19,19 @@ import {
 } from "./telegram.js";
 
 export const ACCOUNT_HEADER = "x-muse-account-id";
+
+export function isGroupChatType(chatType) {
+  return chatType === "group" || chatType === "supergroup";
+}
+/** 旧队列批次是否纯群聊（新批次看 chat_types，旧批次扫正文 chat_type 行）。 */
+export function isGroupOnlyBatch(batch) {
+  if (Array.isArray(batch?.chat_types) && batch.chat_types.length > 0) {
+    return batch.chat_types.every(isGroupChatType);
+  }
+  const text = typeof batch?.text === "string" ? batch.text : "";
+  const types = [...text.matchAll(/chat_type: [^\n]*\((\w+)\)/g)].map((m) => m[1]);
+  return types.length > 0 && types.every(isGroupChatType);
+}
 export const RELAY_HEADER = "x-muse-relay-source";
 
 export function createInitialState() {
@@ -302,6 +315,7 @@ export class WakeCoordinator {
         stop_seq: batch.stop_seq ?? 0,
         message_ids: batch.message_ids ?? [],
         thread_ids: batch.thread_ids ?? [],
+        chat_types: batch.chat_types ?? [],
         email_sent: false,
         email_sent_at: null,
         mail_skipped_presence: skipMail,
@@ -334,6 +348,11 @@ export class WakeCoordinator {
       if (parsed.status !== "ok") {
         // 非白名单 / 非允许类型：不读写存储、不发邮件、不调度 alarm。
         return { result: parsed.status };
+      }
+      if (!this.config.groupChatEnabled && isGroupChatType(parsed.event.chat_type)) {
+        // 群聊已停（GROUP_CHAT_ENABLED 未开）：群消息不入队、不唤醒、不广播，
+        // 不读写存储；私聊完全不变。relay 广播同走此门。
+        return { result: "group_disabled" };
       }
 
       const state = await this._load();
@@ -665,11 +684,12 @@ export class WakeCoordinator {
     const list = Array.isArray(state.recent_batches)
       ? state.recent_batches
       : [];
-    let items = list;
+    // 群聊停用时旧队列纯群批次直接过滤，不堵私聊拉取/ack。
+    let items = this.config.groupChatEnabled ? list : list.filter((b) => !isGroupOnlyBatch(b));
     if (since) {
-      const index = list.findIndex((item) => item.batch_id === since);
+      const index = items.findIndex((item) => item.batch_id === since);
       // since 已被淘汰或不存在时返回全部保留批次；调用端按 batch_id 去重。
-      if (index >= 0) items = list.slice(index + 1);
+      if (index >= 0) items = items.slice(index + 1);
     }
     return Response.json(items.map(toQueueItem), { status: 200 });
   }

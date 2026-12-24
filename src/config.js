@@ -1,5 +1,5 @@
 export const SERVICE_NAME = "muse-tg-wake";
-export const VERSION = "3.12.1";
+export const VERSION = "3.13.0";
 
 /** 每个账号一个独立 DO 实例；DO 名称由 account_id 派生，保证队列/去重/冷却/重试按账号隔离。 */
 export const DO_NAME_PREFIX = "muse-tg-wake:account:";
@@ -70,39 +70,6 @@ function intFromEnv(env, key, fallback) {
   if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
   const parsed = Number.parseInt(String(raw), 10);
   return Number.isFinite(parsed) ? parsed : fallback;
-}
-
-/** 报警分级默认阈值（L1 < L2 < L3，时长秒 / 积压条）。 */
-export const ALERT_LEVEL_DEFAULTS = Object.freeze([
-  Object.freeze({ level: 1, minAgeSec: 180, minBacklog: 5 }),
-  Object.freeze({ level: 2, minAgeSec: 600, minBacklog: 10 }),
-  Object.freeze({ level: 3, minAgeSec: 1800, minBacklog: 20 }),
-]);
-
-function normalizeAlertLevels(env) {
-  const levels = ALERT_LEVEL_DEFAULTS.map((d) => ({
-    level: d.level,
-    minAgeSec: clamp(intFromEnv(env, `ALERT_L${d.level}_AGE_SEC`, d.minAgeSec), 30, 86400),
-    minBacklog: clamp(intFromEnv(env, `ALERT_L${d.level}_BACKLOG`, d.minBacklog), 1, 1000),
-  }));
-  const monotonic = levels.every(
-    (l, i) => i === 0 || (l.minAgeSec > levels[i - 1].minAgeSec && l.minBacklog > levels[i - 1].minBacklog),
-  );
-  if (!monotonic) {
-    console.warn("[config] alert thresholds not monotonic (need L1<L2<L3), falling back to defaults");
-    return ALERT_LEVEL_DEFAULTS.map((d) => ({ ...d }));
-  }
-  return levels;
-}
-
-function normalizeAlertTelegramChatId(env) {
-  const raw = String(env?.ALERT_TELEGRAM_CHAT_ID ?? "").trim();
-  if (!raw) return "";
-  if (!/^-?\d{1,20}$/.test(raw)) {
-    console.warn("[config] ALERT_TELEGRAM_CHAT_ID format invalid, falling back to disabled");
-    return "";
-  }
-  return raw;
 }
 
 /**
@@ -178,15 +145,20 @@ export function loadConfig(env = {}) {
       String(env.ALERTS_ENABLED ?? "").trim().toLowerCase(),
     ),
     // 报警分级阈值可调（env 覆盖，非法/缺失用默认；单位秒/条）。
-    // v3.12.1 单调性校验：L1 < L2 < L3（时长与积压两维都须严格递增），
-    // 异常时整组回退默认并打日志，不崩溃、不打印配置值。
-    alertLevels: normalizeAlertLevels(env),
+    alertLevels: [
+      { level: 1, minAgeSec: clamp(intFromEnv(env, "ALERT_L1_AGE_SEC", 180), 30, 86400), minBacklog: clamp(intFromEnv(env, "ALERT_L1_BACKLOG", 5), 1, 1000) },
+      { level: 2, minAgeSec: clamp(intFromEnv(env, "ALERT_L2_AGE_SEC", 600), 30, 86400), minBacklog: clamp(intFromEnv(env, "ALERT_L2_BACKLOG", 10), 1, 1000) },
+      { level: 3, minAgeSec: clamp(intFromEnv(env, "ALERT_L3_AGE_SEC", 1800), 30, 86400), minBacklog: clamp(intFromEnv(env, "ALERT_L3_BACKLOG", 20), 1, 1000) },
+    ],
     alertCooldownMs: clamp(intFromEnv(env, "ALERT_COOLDOWN_MS", 900000), 60000, 86400000),
     // 报警第二通道（可选）：设 ALERT_TELEGRAM_CHAT_ID 后报警同时私聊该 chat，
-    // 用本账号 bot_token 发送；不设则只有邮件。chat_id 非密钥，但日志不打印其值。
-    // v3.12.1 基础格式校验：只接受整数 chat_id（私聊为正、群为负），
-    // 异常时回退默认（空 = 不启用第二通道）并打日志，不崩溃。
-    alertTelegramChatId: normalizeAlertTelegramChatId(env),
+    // 用本账号 bot_token 发送；不设则只有邮件。chat_id 非密钥。
+    alertTelegramChatId: String(env.ALERT_TELEGRAM_CHAT_ID ?? "").trim(),
+    // 群聊总开关：默认关（主人决定停群广播，互联替代群聊）；私聊不受影响。
+    // 恢复：GROUP_CHAT_ENABLED=1/true/on 后重新部署（或改 plain var）。
+    groupChatEnabled: ["1", "true", "on"].includes(
+      String(env.GROUP_CHAT_ENABLED ?? "").trim().toLowerCase(),
+    ),
   };
 }
 

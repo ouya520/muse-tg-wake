@@ -5,7 +5,7 @@ import worker from "../src/index.js";
 
 function envWith(ingested) {
   const accounts = ["acct-a", "acct-b"].map((id) => ({ account_id: id, enabled: true, wake_from: "wake@example.test", wake_to: id + "@muse.ai", mail_channel: "resend" }));
-  return { ACCOUNTS_JSON: JSON.stringify(accounts),
+  return { GROUP_CHAT_ENABLED: "1", ACCOUNTS_JSON: JSON.stringify(accounts),
     QUEUE_FETCH_SECRET__ACCT_A: "qfs-a", ALLOWED_USER_ID__ACCT_A: "111", ALLOWED_CHAT_IDS__ACCT_A: "111,-1001", TG_BOT_TOKEN__ACCT_A: "bot-a",
     QUEUE_FETCH_SECRET__ACCT_B: "qfs-b", ALLOWED_USER_ID__ACCT_B: "111", ALLOWED_CHAT_IDS__ACCT_B: "111,-1001",
     WAKE_DO: { idFromName: (n) => n, get: (n) => ({ fetch: async (req) => { ingested.push({ name: n, body: await req.json() }); return new Response("{}", { status: 200 }); } }) } };

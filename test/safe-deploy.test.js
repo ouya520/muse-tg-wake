@@ -25,6 +25,13 @@ test("safe-deploy：密钥只读 env，不含密钥字面量、不打印 token",
   assert.ok(!/\d{5,}:[A-Za-z0-9_-]{20,}/.test(script));
 });
 
+test("safe-deploy：plain var 白名单覆盖含 PRESENCE/FALLBACK/GROUP", () => {
+  for (const name of ["ALERTS_ENABLED", "GROUP_CHAT_ENABLED", "PRESENCE_TTL_MS", "FALLBACK_MAIL_MS"]) {
+    assert.ok(script.includes(`"${name}"`), name);
+  }
+  assert.ok(!/console\.log\([^)]*\.text/.test(script));
+});
+
 test("CI：Actions 钉 SHA、最小权限、版本三校验", () => {
   assert.match(ci, /actions\/checkout@[0-9a-f]{40}/);
   assert.match(ci, /actions\/setup-node@[0-9a-f]{40}/);

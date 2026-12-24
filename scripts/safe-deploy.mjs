@@ -4,7 +4,8 @@
 //
 // 用法：
 //   CF_API_TOKEN=... CF_ACCOUNT_ID=... node scripts/safe-deploy.mjs [--apply]
-//   可选 env：CF_WORKER_NAME（默认 muse-tg-wake）、ALERTS_ENABLED（设则覆盖该 plain var）
+//   可选 env：CF_WORKER_NAME（默认 muse-tg-wake）；plain var 覆盖（设则覆盖）：
+//   ALERTS_ENABLED、GROUP_CHAT_ENABLED、PRESENCE_TTL_MS、FALLBACK_MAIL_MS
 // 密钥只从环境变量读，不进仓、不进聊天、不打印。默认 dry-run，--apply 才上传。
 // 流程：读线上 settings 全部 bindings -> 校验 ACCOUNTS_JSON 存在（读不到中止）
 //       -> 以原 plain_text vars + keep_bindings(secret) 上传 src/*.js 模块
@@ -45,10 +46,12 @@ if (!accountsVar || !accountsVar.text || accountsVar.text === "[]") {
 const otherBindings = bindings.filter((b) => b.type !== "plain_text" && b.type !== "secret_text" && b.type !== "secret_key");
 
 const nextVars = plainVars.map((b) => ({ type: "plain_text", name: b.name, text: b.text }));
-if (process.env.ALERTS_ENABLED !== undefined) {
-  const existing = nextVars.find((b) => b.name === "ALERTS_ENABLED");
-  if (existing) existing.text = String(process.env.ALERTS_ENABLED);
-  else nextVars.push({ type: "plain_text", name: "ALERTS_ENABLED", text: String(process.env.ALERTS_ENABLED) });
+// 白名单 plain var 环境覆盖：只覆盖命名变量，不打印任何 var 值。
+for (const name of ["ALERTS_ENABLED", "GROUP_CHAT_ENABLED", "PRESENCE_TTL_MS", "FALLBACK_MAIL_MS"]) {
+  if (process.env[name] === undefined) continue;
+  const existing = nextVars.find((b) => b.name === name);
+  if (existing) existing.text = String(process.env[name]);
+  else nextVars.push({ type: "plain_text", name, text: String(process.env[name]) });
 }
 
 const moduleFiles = readdirSync(join(root, "src")).filter((f) => f.endsWith(".js")).sort();

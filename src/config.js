@@ -1,5 +1,5 @@
 export const SERVICE_NAME = "muse-tg-wake";
-export const VERSION = "3.13.0";
+export const VERSION = "3.14.0";
 
 /** 每个账号一个独立 DO 实例；DO 名称由 account_id 派生，保证队列/去重/冷却/重试按账号隔离。 */
 export const DO_NAME_PREFIX = "muse-tg-wake:account:";
@@ -158,6 +158,17 @@ export function loadConfig(env = {}) {
     // 恢复：GROUP_CHAT_ENABLED=1/true/on 后重新部署（或改 plain var）。
     groupChatEnabled: ["1", "true", "on"].includes(
       String(env.GROUP_CHAT_ENABLED ?? "").trim().toLowerCase(),
+    ),
+    // 私聊快速通道：默认开，私聊立即成批不去抖不冷却（一句一唤醒）；
+    // PRIVATE_FAST_LANE=0/false/off 关回旧去抖/冷却参数。
+    privateFastLane: !["0", "false", "off"].includes(
+      String(env.PRIVATE_FAST_LANE ?? "").trim().toLowerCase(),
+    ),
+    // 防滥用下限：快速通道每账号每分钟上限，超限回落旧攒批（不丢消息）。
+    privateFastLaneMaxPerMin: clamp(
+      intFromEnv(env, "PRIVATE_FAST_LANE_MAX_PER_MIN", 30),
+      1,
+      300,
     ),
   };
 }

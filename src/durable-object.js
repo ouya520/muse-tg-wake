@@ -388,6 +388,22 @@ export class WakeCoordinator {
         this._enqueue(state, event, now, true);
       } else if (event.is_wake) {
         this._enqueue(state, event, now, true);
+      } else if (
+        this.config.privateFastLane &&
+        event.chat_type === "private" &&
+        !relaySource
+      ) {
+        // 私聊快速通道：立即成批（force_flush 绕过去抖与冷却，alarm 立即触发），
+        // 连发后一条不被前一条冷却挡住。防滥用：超每分钟上限回落旧攒批。
+        state.fast_lane_timestamps = (state.fast_lane_timestamps || []).filter(
+          (t) => now - t < 60000,
+        );
+        if (state.fast_lane_timestamps.length < this.config.privateFastLaneMaxPerMin) {
+          state.fast_lane_timestamps.push(now);
+          this._enqueue(state, event, now, true);
+        } else {
+          this._enqueue(state, event, now, false);
+        }
       } else {
         this._enqueue(state, event, now, false);
       }

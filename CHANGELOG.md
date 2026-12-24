@@ -1,5 +1,10 @@
 # Changelog
 
+## v3.14.0
+- 私聊快速通道默认开：立即成批不去抖不冷却，PRIVATE_FAST_LANE=0 关回旧参数；
+  PRIVATE_FAST_LANE_MAX_PER_MIN 防滥用上限（默认 30，超限回落攒批）。
+  health 加 private_fast_lane。
+
 ## v3.13.0
 - 停群广播：GROUP_CHAT_ENABLED 默认关，群消息不入队/不唤醒/不广播，
   私聊不变，旧队列纯群批次过滤；设 =1 可恢复。health 加 group_chat_enabled。

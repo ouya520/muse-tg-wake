@@ -1,6 +1,6 @@
 {
   "name": "muse-tg-wake",
-  "version": "3.13.0",
+  "version": "3.14.0",
   "private": true,
   "type": "module",
   "description": "Multi-account Telegram Webhook -> per-account Durable Object aggregation/cooldown/retry/queue API/admin provisioning with HTML login/account edit-toggle-delete with inline confirmation/global defaults/auto account id/install command/verification mail/temporary identify webhook with restore/presence-aware mail skip/one-click deploy/setup self-check/voice reply -> domain email wake relay for Muse",

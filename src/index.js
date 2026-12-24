@@ -442,6 +442,7 @@ function handleHealth(env) {
     mode: "telegram-webhook-wake-relay",
     alerts_enabled: loadConfig(env).alertsEnabled,
     group_chat_enabled: loadConfig(env).groupChatEnabled,
+    private_fast_lane: loadConfig(env).privateFastLane,
     accounts: {
       enabled: accounts.enabled,
       total: accounts.total,

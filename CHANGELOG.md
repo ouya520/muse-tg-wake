@@ -1,5 +1,8 @@
 # Changelog
 
+## v3.14.1
+- 唤醒邮件正文顶部 ACTION_REQUIRED 执行指令 + DEDUP_RULE，主题 [需回复]/[STOP] 标记。
+
 ## v3.14.0
 - 私聊快速通道默认开：立即成批不去抖不冷却，PRIVATE_FAST_LANE=0 关回旧参数；
   PRIVATE_FAST_LANE_MAX_PER_MIN 防滥用上限（默认 30，超限回落攒批）。

@@ -58,8 +58,17 @@ function renderHeader({
   const stopMarker = stop
     ? ">>> [STOP] 主人发送了 /stop：立即停止当前任务，等待后续唤醒 <<<"
     : "-";
+  const actionLines = stop
+    ? [
+        "ACTION_REQUIRED: /stop批次：停当前任务勿回复；ack+seen后复查未ack=0。",
+      ]
+    : [
+        "ACTION_REQUIRED: 必须执行勿只看：拉队列→Telegram回复→ack+seen→复查未ack=0。",
+        "DEDUP_RULE: 仅核实已seen+acked才可判重复不回，否则必须回复。",
+      ];
   return [
     "===== MUSE TG WAKE =====",
+    ...actionLines,
     `ACCOUNT_ID: ${accountId}`,
     `ROUTE_ACCOUNT_ID: ${accountId}`,
     `BATCH_ID: ${batchId}`,
@@ -311,7 +320,9 @@ export function buildBatches(
       // 保守预算下不应触发；显式失败优于发出超限邮件。
       throw new MailError("batch_body_limit_exceeded");
     }
-    const subject = `[TG唤醒][BRIDGE][${routeAccountId}] ${items.length}条 ${createdAt} ${batchId}`;
+    const subject = stop
+      ? `[TG唤醒][STOP][BRIDGE][${routeAccountId}] ${items.length}条 ${createdAt} ${batchId}`
+      : `[TG唤醒][需回复][BRIDGE][${routeAccountId}] ${items.length}条 ${createdAt} ${batchId}`;
     return {
       account_id: routeAccountId,
       batch_id: batchId,

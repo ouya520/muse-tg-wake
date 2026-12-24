@@ -85,7 +85,7 @@ test("presence marks account online: wake mail skipped, batch only in queue with
   assert.equal(list.body[0].email_sent, false);
   assert.equal(list.body[0].email_sent_at, null);
   assert.match(list.body[0].text, /online-skip-me/);
-  assert.match(list.body[0].subject, /^\[TG唤醒\]\[BRIDGE\]\[acct-a\] 1条 /);
+  assert.match(list.body[0].subject, /^\[TG唤醒\]\[需回复\]\[BRIDGE\]\[acct-a\] 1条 /);
 
   // v3.7：90 秒未 ack 补发一封兜底唤醒邮件，之后不再重复。
   await advance(harness, T0 + 30 * 60 * 1000);
@@ -462,7 +462,7 @@ test("health stays unchanged in v2.3: no presence fields, version bumped", async
   const body = await response.json();
   assert.equal(response.status, 200);
   assert.equal(body.version, VERSION);
-  assert.equal(body.version, "3.14.0");
+  assert.equal(body.version, "3.14.1");
   assert.equal(typeof body.alerts_enabled, "boolean");
   assert.deepEqual(Object.keys(body).sort(), [
     "accounts",

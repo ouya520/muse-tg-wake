@@ -318,7 +318,7 @@ test("queue list returns recent aggregated batches with full text, created_at, e
   const first = list.body[0];
   assert.equal(first.account_id, "acct-a");
   assert.match(first.batch_id, /^tgw_acct-a_/);
-  assert.match(first.subject, /^\[TG唤醒\]\[BRIDGE\]\[acct-a\] 1条 /);
+  assert.match(first.subject, /^\[TG唤醒\]\[需回复\]\[BRIDGE\]\[acct-a\] 1条 /);
   assert.match(first.text, /queue-batch-one/);
   assert.equal(first.created_at, new Date(T0 + 9000).toISOString());
   assert.equal(first.email_sent, true);

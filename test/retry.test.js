@@ -107,7 +107,7 @@ test("retry cap: after MAX_SEND_ATTEMPTS the batch moves to dead_letters and sto
   assert.equal(dead.error, "resend_http_500");
   assert.equal(dead.failed_at, T0 + 24000);
   assert.deepEqual(dead.message_ids, [2]);
-  assert.match(dead.subject, /^\[TG唤醒\]\[BRIDGE\]\[acct-a\] 1条 /);
+  assert.match(dead.subject, /^\[TG唤醒\]\[需回复\]\[BRIDGE\]\[acct-a\] 1条 /);
   assert.equal(dead.batch_id, fetchMock.resendCalls[0].headers["Idempotency-Key"]);
   assert.ok(harness.storage.alarm > T0, "v3.10 retention alarm scheduled");
 

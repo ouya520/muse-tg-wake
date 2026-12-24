@@ -54,7 +54,7 @@ test("single overlong message is truncated so body <= 6000 chars and message_id 
   assert.match(batch.text, /BATCH_PART: 1\/1/);
   assert.equal(
     batch.subject,
-    `[TG唤醒][BRIDGE][acct-a] 1条 ${new Date(T0).toISOString()} ${batch.batch_id}`,
+    `[TG唤醒][需回复][BRIDGE][acct-a] 1条 ${new Date(T0).toISOString()} ${batch.batch_id}`,
   );
   assert.match(batch.text, /ACCOUNT_ID: acct-a/);
   assert.match(batch.text, /ROUTE_ACCOUNT_ID: acct-a/);
@@ -87,7 +87,7 @@ test("over-limit batch is split into multiple labeled parts with every message_i
     assert.match(batch.text, new RegExp(`BATCH_ID: ${batch.batch_id}`));
     assert.equal(batch.part, i + 1);
     assert.equal(batch.total, total);
-    assert.equal(batch.subject.startsWith("[TG唤醒][BRIDGE][acct-a] "), true);
+    assert.equal(batch.subject.startsWith("[TG唤醒][需回复][BRIDGE][acct-a] "), true);
     assert.equal(batch.subject.includes(batch.batch_id), true);
     assert.equal(batch.subject.includes(new Date(T0).toISOString()), true);
     assert.equal(batch.text.includes("内容已截断"), false);
@@ -162,7 +162,7 @@ test("Resend is the default channel; request carries Idempotency-Key=batch_id an
   assert.equal(call.headers["Idempotency-Key"], batchId);
   assert.equal(
     subject,
-    `[TG唤醒][BRIDGE][acct-a] 1条 ${new Date(T0 + 9000).toISOString()} ${batchId}`,
+    `[TG唤醒][需回复][BRIDGE][acct-a] 1条 ${new Date(T0 + 9000).toISOString()} ${batchId}`,
   );
   assert.match(text, /ACCOUNT_ID: acct-a/);
   assert.match(text, /ROUTE_ACCOUNT_ID: acct-a/);
@@ -219,7 +219,7 @@ test("send_email channel uses Cloudflare binding and does not require RESEND_API
   const message = binding.calls[0];
   assert.equal(message.from, FROM_EMAIL);
   assert.equal(message.to, TO_EMAIL);
-  assert.match(message.subject, /^\[TG唤醒\]\[BRIDGE\]\[acct-a\] 1条 /);
+  assert.match(message.subject, /^\[TG唤醒\]\[需回复\]\[BRIDGE\]\[acct-a\] 1条 /);
   assert.match(message.text, /via-binding/);
   assert.match(message.text, /BATCH_ID: tgw_acct-a_/);
   assert.ok(message.text.length <= 6000);
@@ -252,7 +252,7 @@ test("max-length account_id still fits the 6000-char body limit and stays in sub
   for (const batch of batches) {
     assert.ok(batch.text.length <= 6000);
     assert.match(batch.text, new RegExp(`ACCOUNT_ID: ${longAccountId}`));
-    assert.equal(batch.subject.startsWith(`[TG唤醒][BRIDGE][${longAccountId}] `), true);
+    assert.equal(batch.subject.startsWith(`[TG唤醒][需回复][BRIDGE][${longAccountId}] `), true);
     assert.equal(batch.batch_id.startsWith(`tgw_${longAccountId}_`), true);
     assert.ok(batch.batch_id.length <= 72);
   }

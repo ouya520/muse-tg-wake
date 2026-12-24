@@ -75,5 +75,5 @@ test("v3.9 install.sh preflight/atomic/break/curl config", () => {
 
 test("v3.9 version health", async () => {
   const r=await worker.fetch(new Request("https://wake.example.test/health"),{ACCOUNTS_JSON:"[]"});
-  assert.equal((await r.json()).version,"3.14.0");
+  assert.equal((await r.json()).version,"3.14.1");
 });

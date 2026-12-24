@@ -105,7 +105,7 @@ test("two accounts process inbound in parallel with isolated DOs, state, batch_i
   assert.deepEqual(emailsA[0].to, [TO_EMAIL]);
   assert.equal(emailsA[0].text.includes("only-for-account-a"), true);
   assert.equal(emailsA[0].text.includes("only-for-account-b"), false);
-  assert.match(emailsA[0].subject, /^\[TG唤醒\]\[BRIDGE\]\[acct-a\] 1条 /);
+  assert.match(emailsA[0].subject, /^\[TG唤醒\]\[需回复\]\[BRIDGE\]\[acct-a\] 1条 /);
   assert.match(emailsA[0].text, /ACCOUNT_ID: acct-a/);
   assert.match(emailsA[0].text, /BATCH_ID: tgw_acct-a_/);
 
@@ -113,7 +113,7 @@ test("two accounts process inbound in parallel with isolated DOs, state, batch_i
   assert.deepEqual(emailsB[0].to, [TO_EMAIL_B]);
   assert.equal(emailsB[0].text.includes("only-for-account-b"), true);
   assert.equal(emailsB[0].text.includes("only-for-account-a"), false);
-  assert.match(emailsB[0].subject, /^\[TG唤醒\]\[BRIDGE\]\[acct-b\] 1条 /);
+  assert.match(emailsB[0].subject, /^\[TG唤醒\]\[需回复\]\[BRIDGE\]\[acct-b\] 1条 /);
   assert.match(emailsB[0].text, /ACCOUNT_ID: acct-b/);
   assert.match(emailsB[0].text, /BATCH_ID: tgw_acct-b_/);
 
@@ -438,7 +438,7 @@ test("new account works by configuration only (ACCOUNTS_JSON + suffixed secrets)
   assert.equal(emails.length, 1);
   assert.equal(emails[0].from, "wake-c@example.test");
   assert.deepEqual(emails[0].to, ["muse-c@example.test"]);
-  assert.match(emails[0].subject, /^\[TG唤醒\]\[BRIDGE\]\[acct-c\] 1条 /);
+  assert.match(emails[0].subject, /^\[TG唤醒\]\[需回复\]\[BRIDGE\]\[acct-c\] 1条 /);
   assert.match(emails[0].text, /ACCOUNT_ID: acct-c/);
   assert.match(emails[0].text, /ROUTE_ACCOUNT_ID: acct-c/);
   assert.match(emails[0].text, /hello-new-account-c/);
@@ -478,7 +478,7 @@ test("per-account MAIL_CHANNEL: account A uses Resend while account B uses send_
   assert.equal(binding.calls.length, 1);
   assert.equal(binding.calls[0].from, FROM_EMAIL_B);
   assert.equal(binding.calls[0].to, TO_EMAIL_B);
-  assert.match(binding.calls[0].subject, /^\[TG唤醒\]\[BRIDGE\]\[acct-b\] 1条 /);
+  assert.match(binding.calls[0].subject, /^\[TG唤醒\]\[需回复\]\[BRIDGE\]\[acct-b\] 1条 /);
   assert.match(binding.calls[0].text, /ACCOUNT_ID: acct-b/);
   assert.match(binding.calls[0].text, /b-via-binding/);
 });
